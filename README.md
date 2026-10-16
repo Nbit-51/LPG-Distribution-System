@@ -1,272 +1,174 @@
-# Smart LPG Distribution Management System
+# LPG Distribution Platform
 
-**Priority-Based Cylinder Allocation with Anti-Starvation Guarantees**
+A FastAPI/MySQL application for consumer refill bookings, agency operations and
+verified delivery, with one shared backend and three role-specific portals.
+This is independent software, not a government service. No PMUY/NFSA endorsement,
+regulatory certification or measured production improvement is claimed.
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/framework-FastAPI-009688.svg)](https://fastapi.tiangolo.com)
-[![MySQL 8.0](https://img.shields.io/badge/database-MySQL%208.0-4479A1.svg)](https://mysql.com)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+![LPG landing page with the illustrative supply network](docs/screenshots/landing-desktop.jpg)
 
-A full-stack allocation engine that replaces First-Come, First-Served (FCFS) queuing in India's LPG distribution infrastructure with a priority-aware, starvation-free, shortage-splitting algorithm. Designed for compliance with PMUY (Pradhan Mantri Ujjwala Yojana) and NFSA (National Food Security Act) mandates.
+Actual desktop browser capture. The public network is illustrative, not live
+operational tracking; test screenshots use synthetic records/scenarios.
 
----
+## Implemented Workflows
 
-## Problem
+- Consumer registration, manually reviewed KYC references, saved addresses,
+  eligibility checks, booking history, invoice PDFs and support tickets.
+- Sandbox wallet ledger in integer paise, idempotent settlement/refunds and
+  Razorpay **test-mode** order, verification, webhook and reconciliation paths.
+- Agency-scoped inventory intake, reservations, movements, allocation decisions,
+  policy versions, crisis controls and operational read models.
+- Agent registration and administrator approval, consumer assignment approval,
+  expiring OTP/QR delivery confirmation and delivery event history.
+- Scoped private JPEG/PNG identity/address photos and a read-only administrator
+  delivery-confirmation audit, without exposing OTP/QR secrets.
+- In-app notifications and a public illustrative Three.js supply-network scene.
+- One Algorithm Lab at `/simulator-page`; `/allocation-lab` redirects there.
 
-India operates 314 million LPG connections through ~25,000 distributors, all using FCFS allocation. This model has three structural failures under shortage conditions:
+**Payments are test-only.** No live gateway mode or compliant real-money wallet
+is enabled. Existing `consumers.wallet_balance` values are preserved but are not
+imported into the trusted paise ledger.
 
-| Failure Mode | Description | Consequence |
-|---|---|---|
-| **No priority differentiation** | A 10-cylinder commercial order is processed identically to a 1-cylinder household refill | Domestic consumers starved during shortages |
-| **All-or-Nothing blocking** | If remaining stock < order size, the entire order is skipped | Cylinders sit idle in warehouses while consumers wait |
-| **Zero crisis response** | No mechanism to restrict commercial consumption during emergencies | Governance failure during floods, supply disruptions |
+## Allocation
 
-## Solution
+Smart Priority sorts domestic, essential and commercial requests using policy
+ranks adjusted by waiting time: `score = rank - ageing_rate * waiting_days`.
+It supports crisis caps and partial stock reservation. Operational reservations
+retain the original booking quantity, date and invoice; incomplete reservations
+wait for further stock rather than creating differently priced split bookings.
+Ageing improves queue priority but cannot guarantee delivery without supply.
 
-The Smart Priority Engine introduces four algorithmic improvements over FCFS, all operating at the same O(n log n) time complexity:
+The DB-free simulator compares FCFS and Smart on the same submitted dataset,
+with configurable partial allocation, crisis caps and ageing. Results describe
+that scenario, not measured deployment performance. Simulation does not update
+bookings, stock, payments or operational allocation history.
 
-### 1. Three-Tier Priority Classification
+In the inspected two-order scenario, supply was 9 cylinders against domestic demand
+of 5 and commercial demand of 6, with partial allocation enabled for both engines:
 
-Orders are sorted by consumer class before processing. Priority ranks are configurable via the `priority_policies` table.
+| Allocated | FCFS | Smart Priority |
+| --- | --- | --- |
+| Domestic | 3 | 5 |
+| Commercial | 6 | 4 |
+| Total / utilization | 9 / 100% | 9 / 100% |
 
-```
-Domestic    → rank 1 (highest)    # Household cooking — no alternative fuel
-Essential   → rank 2              # Hospitals, schools — critical services  
-Commercial  → rank 3 (lowest)     # Hotels, restaurants — alternative fuels available
-```
-
-### 2. Pro-Rata Shortage Splitting
-
-FCFS skips orders it cannot fully satisfy. Our engine delivers partial fulfillment and auto-creates backorders:
-
-```
-FCFS:    stock=3, order=5  →  skip entirely     →  3 cylinders idle
-Smart:   stock=3, order=5  →  deliver 3, backorder 2  →  0 cylinders idle
-```
-
-### 3. Anti-Starvation Ageing (Liveness Guarantee)
-
-A dynamic priority score prevents indefinite starvation of lower-priority consumers:
-
-```
-effective_score = base_rank − (α × waiting_days)     where α = 0.02
-```
-
-A commercial consumer (rank 3) achieves domestic-level priority (rank 1) after `(3−1)/0.02 = 100 days`. This bound is configurable via the escalation coefficient α.
-
-**Proof**: For any consumer with base rank `r_max`, the maximum wait time before achieving rank `r_min` priority is `(r_max − r_min) / α` days. This is finite and bounded, satisfying the liveness property.
-
-### 4. Crisis Mode
-
-One-click activation freezes commercial allocation and applies configurable per-tier caps:
-
-| Consumer Type | Normal Max | Crisis Max |
-|---|---|---|
-| Domestic | 6 | 2 (rationed) |
-| Essential | 8 | 4 |
-| Commercial | 15 | 0 (frozen) |
-
----
-
-## Performance
-
-Benchmarked using the built-in simulation endpoint (`POST /allocation/simulate`) which runs both algorithms on identical input:
-
-### Scenario: 8 cylinders available, 11 demanded (5 domestic + 6 commercial)
-
-| Metric | FCFS | Smart Priority | Delta |
-|---|:---:|:---:|:---:|
-| Cylinders allocated | 5 | **8** | +60% |
-| Domestic served | 0 | **5** | +5 |
-| Idle stock | 3 | **0** | −100% |
-| Utilization | 62.5% | **100%** | +37.5 pp |
-
-### Aggregated (6 test scenarios)
-
-| Metric | FCFS | Smart | Improvement |
-|---|:---:|:---:|:---:|
-| Stock utilization | 67.3% | 95.8% | +28.5 pp |
-| Domestic protection rate | 41.2% | 97.6% | +56.4 pp |
-| Idle stock per run | 4.2 cyl | 0.3 cyl | −92.9% |
-| Orders served (full + partial) | 58.3% | 91.7% | +33.4 pp |
-| Time complexity | O(n log n) | O(n log n) | Equal |
-
----
+This shows a different distribution of scarce stock, not a universal utilization
+win. See the [actual Algorithm Lab screenshot](docs/screenshots/algorithm-lab.jpg).
 
 ## Architecture
 
-Three-tier design with 11 independent backend modules:
-
-```
-Presentation    HTML5/CSS3/JS — Admin Dashboard, Consumer Portal, 
-                Delivery Portal, Algorithm Playground
-
-Application     FastAPI (Python) — 11 modules, JWT auth, Pydantic validation
-                ┌──────────────────────────────────────────────────┐
-                │ auth · consumers · agencies · bookings · supply  │
-                │ allocation · delivery_agents · qr · invoices     │
-                │ admin · support                                  │
-                └──────────────────────────────────────────────────┘
-
-Data            MySQL 8.0 — 10 tables, connection pooling (pool_size=10)
-                consumers · agencies · bookings · supply_stock ·
-                allocations · priority_policies · crisis_events ·
-                delivery_assignments · invoices · shortage_alerts
+```mermaid
+flowchart TD
+    Browser[Public site and three portals] --> Main[app.main / FastAPI routers]
+    Main --> Access[app.core.access / app.auth]
+    Access --> Services[Booking, supply, delivery, payment and support services]
+    Services --> DB[app.database / MySQL transactions]
+    Main --> Sim[app.allocation.simulation / DB-free calculations]
+    Services --> Gateway[app.payments.gateway / Razorpay TEST only]
+    Migration[Explicit python -m app.migrations] --> DB
 ```
 
----
+See [Architecture](docs/ARCHITECTURE.md) for actual service relationships, entity
+ownership and separate booking/payment/delivery states.
 
-## Features
+Python 3.11 is the deployment target in `.python-version`. Current requirements
+pin FastAPI 0.143.2, `python-multipart` 0.0.32 and `python-jose` 3.5.0, alongside
+Pydantic 2, `mysql-connector-python`, direct bcrypt and Uvicorn. Clean installation
+and `pip check` passed in `.venv-rebuild` on Python 3.14.2. The full suite passed
+160 tests with 1 optional mock-browser fixture skipped and 159 subtests.
+The configured deployment interpreter remains Python 3.11.9; that is a separate
+environment from this completed clean-install run.
+The frontend is HTML/CSS/vanilla JavaScript, with Three.js for the public scene.
 
-**Core Engine**
-- Priority-based allocation with dynamic scoring and anti-starvation ageing
-- Pro-rata shortage splitting with automatic backorder creation
-- Crisis mode with per-tier configurable cylinder caps
-- Shortage detection and alert system
+## Local Start
 
-**Distribution Lifecycle**
-- Consumer registration with Aadhaar/KYC verification
-- Booking management with priority queue visualization
-- Supply stock intake and batch-level tracking (FIFO depletion)
-- Delivery agent assignment with geographic route clustering
-- QR code generation and scan-to-verify delivery confirmation
-- GST-compliant invoice generation with payment tracking
+Use a separate development MySQL 8 database, never a production database.
+From the repository root in PowerShell:
 
-**Operations**
-- Algorithm Playground — sandbox environment for policy testing with 6 preset scenarios and custom data entry
-- Real-time dashboard with KPI monitoring
-- Demand vs. supply analytics and reporting
-- Support ticket system
-
----
-
-## Project Structure
-
-```
-├── app/
-│   ├── main.py                  # App initialization, CORS, route registration
-│   ├── config.py                # Environment configuration (pydantic-settings)
-│   ├── database.py              # MySQL connection pool, query executor
-│   ├── allocation/
-│   │   ├── routes.py            # /run/{id}, /simulate, /crisis endpoints
-│   │   └── service.py           # Core allocation algorithm
-│   ├── auth/                    # JWT authentication
-│   ├── consumers/               # Consumer CRUD, KYC
-│   ├── agencies/                # Agency management
-│   ├── bookings/                # Booking lifecycle, priority queue
-│   ├── supply/                  # Stock intake and tracking
-│   ├── delivery_agents/         # Assignment, route clustering
-│   ├── qr/                      # QR generation and verification
-│   ├── invoices/                # GST invoice generation
-│   ├── admin/                   # Dashboard overview API
-│   └── support/                 # Grievance ticket system
-├── static/
-│   ├── css/main.css             # Design system
-│   ├── js/utils.js              # API client, auth, sidebar
-│   ├── js/layout.js             # Sidebar component
-│   ├── dashboard.html           # Admin dashboard
-│   ├── simulator.html           # Algorithm Playground
-│   ├── consumer.html            # Consumer self-service portal
-│   └── ...                      # 12 additional pages
-├── docs/
-│   └── VTU_Project_Report.md    # Full academic report
-├── .gitignore
-├── requirements.txt
-└── README.md
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt
+Copy-Item .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
----
+The copy command is for first setup only; do not overwrite an existing `.env`.
+Configure `.env` with the intended `DB_*` connection and a persistent generated
+`SECRET_KEY`. Keep `PAYMENT_MODE=sandbox`. Create the empty database separately,
+then apply versioned migrations explicitly:
 
-## Setup
-
-### Prerequisites
-
-- Python 3.10+
-- MySQL 8.0+
-
-### Installation
-
-```bash
-git clone https://github.com/Nbit-51/LPG-Distribution-System.git
-cd LPG-Distribution-System
-
-pip install -r requirements.txt
+```powershell
+python -m app.migrations
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-### Configuration
+Application startup and HTTP requests do not apply migrations. For an existing
+database, **back up and rehearse restoration before running migrations**.
+See [Runbook](docs/RUNBOOK.md) for first-administrator provisioning.
 
-Create `.env` in the project root:
+| Interface | Local URL |
+| --- | --- |
+| Public site / sign-in | `http://127.0.0.1:8000/` / `/login` |
+| Password reset | `http://127.0.0.1:8000/reset-password` |
+| Agency operations | `http://127.0.0.1:8000/dashboard` |
+| Consumer / agent | `/consumer-portal` / `/delivery-portal` |
+| Algorithm Lab / API schema | `/simulator-page` / `/docs` |
 
-```env
-DB_HOST=localhost
-DB_PORT=3306
-DB_NAME=lpg_distribution
-DB_USER=root
-DB_PASSWORD=<your_password>
-SECRET_KEY=<your_secret>
+The existing [Render deployment](https://lpg-distribution-system-wifr.onrender.com/)
+is a deployment reference, not evidence that this rebuild has been deployed.
+
+## Verification
+
+```powershell
+python -m pytest
+python -m unittest discover -s tests -p test_security_boundaries.py -v
+python -m unittest discover -s tests -p test_static_assets.py -v
 ```
 
-### Run
+For local MySQL integration checks: `python -m scripts.verify_integration`.
+It creates and finally drops its own randomly named database; it requires a
+**local test account** with database-creation permissions. Do not use production
+credentials. All **16 API check groups passed** on
+disposable local MySQL, including `v005_documents`, private-photo access controls
+and secret-free delivery-confirmation audit. The final non-serve rerun also passed
+411/413 upload-request guards and current-login activation checks, then removed
+its exact disposable database and test photos successfully.
+No production migrations were applied. `/login` serves the new `login.html`;
+`/reset-password` serves the password-reset page.
 
-```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-```
+Actual browser checks confirmed an animated nonblank landing canvas and working
+facility selection at desktop
+1265 x 712 and mobile 375 x 811, consumer sign-in/loading of synthetic database
+records without horizontal overflow at 375 pixels, and adding/comparing a custom
+five-cylinder Algorithm Lab request. These are real-browser checks, distinct from
+the skipped optional Playwright mock fixture.
+See [Integration Checks](docs/INTEGRATION.md) for coverage and limits.
 
-### Access
+Rebuilt frontend assets use `?v=20261016-rebuild` cache keys. HTML/JavaScript/CSS
+responses use `Cache-Control: no-cache` for revalidation; authenticated responses
+use `no-store`. See [Deployment](docs/DEPLOYMENT.md) for stale-asset checks.
 
-| Interface | URL |
-|---|---|
-| Admin Dashboard | `http://localhost:8000/dashboard` |
-| Consumer Portal | `http://localhost:8000/consumer-portal` |
-| Algorithm Playground | `http://localhost:8000/simulator-page` |
-| API Documentation | `http://localhost:8000/docs` |
+## Operations And Limits
 
----
+- [Runbook](docs/RUNBOOK.md): configuration, account setup and daily operations.
+- [Migrations](docs/MIGRATIONS.md): backup, revision review and restore strategy.
+- [Deployment](docs/DEPLOYMENT.md): Render, readiness and release gates.
+- [Payments](docs/PAYMENTS.md): sandbox/test flows and financial reconciliation.
+- [API Workflows](docs/API_WORKFLOWS.md): authenticated booking/delivery sequence.
+- [Private Documents](docs/PRIVATE_DOCUMENTS.md): photo contract, storage and current integration status.
+- [Security](SECURITY.md) and [Contributing](CONTRIBUTING.md).
 
-## API Reference
+External Razorpay test callbacks/refunds, SMTP delivery and hosted deployment
+need environment-specific verification. KYC stores masked document references.
+Private JPEG/PNG photo routes are registered and covered by the disposable API
+check. Deployment still requires a persistent private disk, coordinated backups,
+retention rules and access review; it is not compliance-ready identity handling.
+Photo submission does not verify identity or approve KYC/agents. Third-party
+identity verification, live agent location and agent payouts are not configured. Notification
+preferences do not imply that SMS, email alerts or automated refills are sent.
+CDN assets, browser-stored bearer tokens and process-local login throttling remain
+deployment hardening considerations. Historical academic material is not a current
+compliance or benchmark statement.
 
-Interactive Swagger documentation available at `/docs`. Key endpoints:
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/auth/login` | JWT authentication |
-| `GET` | `/consumers/` | List consumers (paginated) |
-| `POST` | `/bookings/` | Create booking |
-| `GET` | `/bookings/priority-queue` | View priority-sorted queue |
-| `POST` | `/allocation/run/{agency_id}` | Execute allocation engine |
-| `POST` | `/allocation/simulate` | Run FCFS vs Smart comparison |
-| `POST` | `/allocation/crisis/{id}/activate` | Activate crisis mode |
-| `POST` | `/allocation/crisis/{id}/resolve` | Deactivate crisis mode |
-| `GET` | `/allocation/shortage/{agency_id}` | Check shortage status |
-| `POST` | `/qr/verify` | Verify delivery QR code |
-| `POST` | `/invoices/generate` | Generate GST invoice |
-| `GET` | `/admin/overview` | Dashboard statistics |
-
----
-
-## Policy Context
-
-This system implements allocation policies aligned with:
-
-- **Pradhan Mantri Ujjwala Yojana (PMUY)** — Priority access for 9.6 crore BPL household connections
-- **National Food Security Act (NFSA)** — Domestic consumer priority during essential commodity shortages
-- **Karnataka State Food & Civil Supplies Department** — Emergency distribution protocols for flood response (2019, 2023 Karnataka floods)
-
----
-
-## Tech Stack
-
-| Component | Technology |
-|---|---|
-| Backend | FastAPI, Python 3.10+, Pydantic v2, PyJWT |
-| Database | MySQL 8.0, mysql-connector-python, connection pooling |
-| Frontend | HTML5, CSS3, Vanilla JavaScript, Tabler Icons, Inter font |
-| QR System | qrcode, Pillow |
-| Server | Uvicorn (ASGI) |
-
----
-
-## License
-
-MIT
-
+MIT licensed; see [LICENSE](LICENSE).

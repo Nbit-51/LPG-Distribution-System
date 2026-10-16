@@ -1,22 +1,33 @@
 """
 LPG Distribution System — Allocation Engine Demo
 Usage:
-    python demo_seed.py          # seed demo data and show queue
-    python demo_seed.py --run    # run allocation and show results  
-    python demo_seed.py --clean  # remove all demo data
+    python demo_seed.py          # dry run; no database connection
+    python demo_seed.py --apply  # seed a disposable demo database
+    python demo_seed.py --run --agency-id ID --apply
+
+Writes require LPG_DEMO_DATABASE=1 and explicit DB_* environment variables.
+Automatic cleanup is disabled to preserve bookings and delivery history.
 """
 
+import argparse
+import os
 import sys
 import mysql.connector
 from datetime import date, timedelta
 
-DB = dict(host="localhost", port=3306, database="lpg_distribution",
-          user="root", password="11362", autocommit=False)
+def database_options():
+    required = ("DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD")
+    if any(not os.environ.get(name) for name in required):
+        raise ValueError("Set DB_HOST, DB_NAME, DB_USER and DB_PASSWORD for a disposable demo database.")
+    return dict(host=os.environ["DB_HOST"], port=int(os.environ.get("DB_PORT", "3306")),
+                database=os.environ["DB_NAME"], user=os.environ["DB_USER"],
+                password=os.environ["DB_PASSWORD"], autocommit=False)
 
 ALPHA = 0.02  # ageing coefficient: 1 tier per 50 days
 
 def q(sql, params=(), fetch=True):
-    c = mysql.connector.connect(**DB)
+    c = mysql.connector.connect(**database_options())
+    cur = None
     try:
         cur = c.cursor(dictionary=True)
         cur.execute(sql, params)
@@ -28,7 +39,8 @@ def q(sql, params=(), fetch=True):
         c.rollback()
         raise
     finally:
-        cur.close()
+        if cur is not None:
+            cur.close()
         c.close()
 
 def p_eff(p_base, days):
@@ -40,13 +52,7 @@ def separator(char="─", width=72):
 # ── Clean ────────────────────────────────────────────────────────────────────
 
 def clean():
-    q("DELETE FROM allocations WHERE booking_id IN "
-      "(SELECT booking_id FROM bookings WHERE delivery_instructions LIKE %s)",
-      ("%DEMO%",), fetch=False)
-    q("DELETE FROM bookings WHERE delivery_instructions LIKE %s",   ("%DEMO%",), fetch=False)
-    q("DELETE FROM supply_stock WHERE notes LIKE %s",               ("%DEMO%",), fetch=False)
-    q("DELETE FROM consumers WHERE address LIKE %s",                ("%DEMO%",), fetch=False)
-    q("DELETE FROM agencies WHERE agency_name = %s", ("Bengaluru Central LPG Agency",), fetch=False)
+    raise ValueError("Automatic demo deletion is disabled. Recreate only a disposable demo database; preserve delivery history.")
 
 # ── Seed ─────────────────────────────────────────────────────────────────────
 
@@ -212,28 +218,35 @@ def run_allocation(agency_id):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
-if __name__ == "__main__":
-
-    if "--clean" in sys.argv:
-        clean()
-        print("Demo data removed.")
-        sys.exit(0)
-
-    if "--run" in sys.argv:
-        rows = q("SELECT agency_id FROM agencies WHERE agency_name = %s",
-                 ("Bengaluru Central LPG Agency",))
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Seed only an explicitly configured disposable demo database.")
+    parser.add_argument("--apply", action="store_true", help="Opt in to demo database writes.")
+    parser.add_argument("--run", action="store_true", help="Allocate for an exact pre-existing demo agency.")
+    parser.add_argument("--agency-id", type=int)
+    parser.add_argument("--clean", action="store_true", help="Removed: automatic deletion is unsafe.")
+    args = parser.parse_args(argv)
+    if args.clean:
+        parser.error("Automatic cleanup is disabled; never delete operational delivery history.")
+    if args.run and (args.agency_id is None or args.agency_id <= 0):
+        parser.error("--run requires an exact positive --agency-id.")
+    if args.agency_id is not None and not args.run:
+        parser.error("--agency-id is only used with --run.")
+    if not args.apply:
+        print("DRY RUN: no database connection or mutation. Use --apply only for a disposable database.")
+        return
+    if os.environ.get("ENVIRONMENT", "development").lower() == "production" or os.environ.get("LPG_DEMO_DATABASE") != "1":
+        parser.error("Set LPG_DEMO_DATABASE=1 only for a disposable, non-production database.")
+    database_options()
+    if args.run:
+        rows = q("SELECT agency_id FROM agencies WHERE agency_id=%s AND address=%s",
+                 (args.agency_id, "12 MG Road, Bengaluru [DEMO]"))
         if not rows:
-            print("No demo data found. Run without flags first.")
-            sys.exit(1)
-        agency_id = rows[-1]["agency_id"]
-        show_queue(agency_id)
-        input("  Press ENTER to run the allocation engine...")
-        run_allocation(agency_id)
-        sys.exit(0)
+            parser.error("Exact demo agency not found; nothing changed.")
+        show_queue(args.agency_id)
+        run_allocation(args.agency_id)
+    else:
+        show_queue(seed())
 
-    clean()
-    agency_id = seed()
-    show_queue(agency_id)
-    print("  Run  'python demo_seed.py --run'    to execute allocation.")
-    print("  Run  'python demo_seed.py --clean'  to remove demo data.")
-    print()
+
+if __name__ == "__main__":
+    main()
