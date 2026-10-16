@@ -1,12 +1,14 @@
-from mysql.connector import pooling, errors
+from mysql.connector import pooling
 import logging
 import time
 import contextvars
+import threading
 from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
 _pool = None
+_pool_lock = threading.Lock()
 # ContextVar to hold a connection for request-scoped connection reuse / transactions
 _conn_var = contextvars.ContextVar("db_connection", default=None)
 
@@ -15,12 +17,17 @@ _static_cache = {}
 _static_cache_expiry = {}
 
 def _get_pool():
+    with _pool_lock:
+        return _initialize_pool()
+
+
+def _initialize_pool():
     global _pool
     if _pool is None:
         from app.config import settings
         pool_kwargs = dict(
             pool_name="lpg_pool",
-            pool_size=20, # Increased pool_size from 3 to 20 for higher throughput
+            pool_size=settings.db_pool_size,
             host=settings.db_host,
             port=settings.db_port,
             database=settings.db_name,
@@ -38,16 +45,14 @@ def _get_pool():
     return _pool
 
 def get_connection():
-    """Get a pooled connection with automatic retry on stale connections."""
+    """Reconnect stale sessions without replacing an exhausted, bounded pool."""
+    conn = _get_pool().get_connection()
     try:
-        conn = _get_pool().get_connection()
         conn.ping(reconnect=True, attempts=2, delay=1)
         return conn
-    except (errors.PoolError, errors.InterfaceError):
-        # Pool exhausted or stale — reset and retry
-        global _pool
-        _pool = None
-        return _get_pool().get_connection()
+    except Exception:
+        conn.close()
+        raise
 
 @contextmanager
 def db_session(autocommit=True):
@@ -81,7 +86,7 @@ def db_session(autocommit=True):
 def execute_query(query, params=(), fetch=True):
     # Intercept static configuration queries to bypass DB call and reduce latency
     clean_query = " ".join(query.lower().split())
-    is_cacheable = fetch and any(
+    is_cacheable = fetch and clean_query.startswith("select") and "for update" not in clean_query and _conn_var.get() is None and any(
         table in clean_query 
         for table in ["booking_restrictions", "priority_policies"]
     )
@@ -111,6 +116,7 @@ def execute_query(query, params=(), fetch=True):
     
     # Otherwise, open a short-lived connection
     conn = get_connection()
+    cursor = None
     try:
         cursor = conn.cursor(dictionary=True)
         cursor.execute(query, params)
@@ -128,8 +134,27 @@ def execute_query(query, params=(), fetch=True):
         conn.rollback()
         raise
     finally:
-        cursor.close()
+        if cursor is not None:
+            cursor.close()
         conn.close()
+
+
+@contextmanager
+def transaction():
+    """Keep locks and every write in a business operation on one connection."""
+    with db_session(autocommit=True) as conn:
+        yield conn
+
+
+def execute_update(query, params=()):
+    """Return affected rows for guarded state transitions and conditional updates."""
+    with transaction() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(query, params)
+            return cursor.rowcount
+        finally:
+            cursor.close()
 
 def call_procedure(proc_name, args=()):
     active_conn = _conn_var.get()

@@ -4,9 +4,13 @@ from typing import Optional
 from app.database import execute_query
 from app.auth.service import get_current_admin
 from app.consumers.schemas import KYCUpdate
+from app.core.access import principal, admin, operator, scope
+from app.core.events import audit
+from app.database import transaction
+from app.auth.service import require_superadmin
 
 
-router = APIRouter(prefix="/admin", tags=["Admin Dashboard"])
+router = APIRouter(prefix="/admin", tags=["Admin Dashboard"], dependencies=[Depends(admin)])
 
 
 # ---------------------------------------------------------------------------
@@ -14,7 +18,7 @@ router = APIRouter(prefix="/admin", tags=["Admin Dashboard"])
 # ---------------------------------------------------------------------------
 
 @router.get("/overview")
-def dashboard_overview(_=Depends(get_current_admin)):
+def dashboard_overview(user=Depends(admin)):
     """
     Single endpoint that returns everything the admin dashboard needs:
     - total consumers, bookings, agencies
@@ -23,48 +27,9 @@ def dashboard_overview(_=Depends(get_current_admin)):
     - unresolved shortages
     - recent bookings
     """
-    consumers = execute_query("SELECT COUNT(*) AS t FROM consumers WHERE is_active = TRUE")[0]["t"]
-    agencies  = execute_query("SELECT COUNT(*) AS t FROM agencies  WHERE is_active = TRUE")[0]["t"]
-
-    booking_stats = execute_query(
-        """SELECT status, COUNT(*) AS count
-           FROM bookings GROUP BY status"""
-    )
-
-    stock_summary = execute_query("SELECT * FROM vw_agency_stock")
-
-    active_crises = execute_query(
-        """SELECT ce.*, a.agency_name FROM crisis_events ce
-           JOIN agencies a ON ce.agency_id = a.agency_id
-           WHERE ce.is_active = TRUE"""
-    )
-
-    shortages = execute_query(
-        """SELECT sa.*, a.agency_name FROM shortage_alerts sa
-           JOIN agencies a ON sa.agency_id = a.agency_id
-           WHERE sa.is_resolved = FALSE ORDER BY sa.shortage_amount DESC LIMIT 10"""
-    )
-
-    recent_bookings = execute_query(
-        """SELECT b.booking_id, b.booking_date, b.status, b.cylinders_requested,
-                  c.full_name, c.consumer_type, a.agency_name
-           FROM bookings b
-           JOIN consumers c ON b.consumer_id = c.consumer_id
-           JOIN agencies  a ON b.agency_id   = a.agency_id
-           ORDER BY b.created_at DESC LIMIT 10"""
-    )
-
-    return {
-        "totals": {
-            "consumers": consumers,
-            "agencies":  agencies,
-            "bookings":  {r["status"]: r["count"] for r in booking_stats},
-        },
-        "stock_summary":    stock_summary,
-        "active_crises":    active_crises,
-        "shortages":        shortages,
-        "recent_bookings":  recent_bookings,
-    }
+    from app.admin.operations import overview
+    result=overview(user=user)
+    return {**result,"crisis_active":bool(execute_query("SELECT crisis_id FROM crisis_events WHERE is_active=TRUE" + (" AND agency_id=%s" if scope(user) is not None else ""),(scope(user),) if scope(user) is not None else ())) }
 
 
 # ---------------------------------------------------------------------------
@@ -72,17 +37,19 @@ def dashboard_overview(_=Depends(get_current_admin)):
 # ---------------------------------------------------------------------------
 
 @router.get("/reports/demand-supply")
-def report_demand_supply(_=Depends(get_current_admin)):
+def report_demand_supply(user=Depends(admin)):
     """Demand vs supply by consumer type per agency."""
-    return execute_query("SELECT * FROM vw_demand_supply_report")
+    agency_id=scope(user)
+    return execute_query("SELECT * FROM vw_demand_supply_report"+(" WHERE agency_id=%s" if agency_id is not None else ""),(agency_id,) if agency_id is not None else ())
 
 
 @router.get("/reports/allocations")
 def report_allocations(
     agency_id: Optional[int] = Query(None),
-    _=Depends(get_current_admin),
+    user=Depends(admin),
 ):
     """Allocation summary: how many cylinders went to each consumer type."""
+    agency_id=scope(user,agency_id)
     where  = "AND b.agency_id = %s" if agency_id else ""
     params = (agency_id,) if agency_id else ()
     return execute_query(
@@ -100,7 +67,7 @@ def report_allocations(
 
 
 @router.get("/reports/crisis-history")
-def report_crisis(_=Depends(get_current_admin)):
+def report_crisis(_=Depends(require_superadmin)):
     return execute_query(
         """SELECT ce.*, a.agency_name FROM crisis_events ce
            JOIN agencies a ON ce.agency_id = a.agency_id
@@ -109,7 +76,7 @@ def report_crisis(_=Depends(get_current_admin)):
 
 
 @router.get("/reports/shortage-history")
-def report_shortages(_=Depends(get_current_admin)):
+def report_shortages(_=Depends(require_superadmin)):
     return execute_query(
         """SELECT sa.*, a.agency_name FROM shortage_alerts sa
            JOIN agencies a ON sa.agency_id = a.agency_id
@@ -118,7 +85,7 @@ def report_shortages(_=Depends(get_current_admin)):
 
 
 @router.get("/reports/consumer-summary")
-def report_consumers(_=Depends(get_current_admin)):
+def report_consumers(_=Depends(require_superadmin)):
     """Consumer counts and cylinder totals by type."""
     return execute_query(
         """SELECT consumer_type,
@@ -148,16 +115,19 @@ class PolicyUpdate(BaseModel):
 
 @router.patch("/policies/{consumer_type}")
 def update_policy(consumer_type: str, body: PolicyUpdate,
-                  _=Depends(get_current_admin)):
+                  user=Depends(principal), _=Depends(require_superadmin)):
     """Update allocation policy for a consumer type."""
     fields = {k: v for k, v in body.model_dump().items() if v is not None}
     if not fields:
         raise HTTPException(400, "No fields to update.")
     set_clause = ", ".join(f"{k} = %s" for k in fields)
-    execute_query(
-        f"UPDATE priority_policies SET {set_clause} WHERE consumer_type = %s",
-        tuple(fields.values()) + (consumer_type,), fetch=False,
-    )
+    if any(value<0 for value in fields.values()) or fields.get("priority_rank",1)<1:
+        raise HTTPException(400,"Policy values must be nonnegative and rank at least one.")
+    import json
+    with transaction():
+        execute_query(f"UPDATE priority_policies SET {set_clause} WHERE consumer_type = %s",tuple(fields.values()) + (consumer_type,), fetch=False)
+        execute_query("INSERT INTO policy_versions(consumer_type,admin_id,policy) VALUES (%s,%s,%s)",(consumer_type,user["id"],json.dumps(fields)),fetch=False)
+        audit(user,"policy_updated","policy",consumer_type,fields)
     rows = execute_query(
         "SELECT * FROM priority_policies WHERE consumer_type = %s", (consumer_type,)
     )
@@ -180,10 +150,12 @@ class RestrictionUpdate(BaseModel):
 
 @router.patch("/restrictions/{consumer_type}")
 def update_restriction(consumer_type: str, body: RestrictionUpdate,
-                       _=Depends(get_current_admin)):
+                       _=Depends(require_superadmin)):
     fields = {k: v for k, v in body.model_dump().items() if v is not None}
     if not fields:
         raise HTTPException(400, "No fields to update.")
+    if any(value<0 for value in fields.values()):
+        raise HTTPException(400,"Restrictions must be nonnegative.")
     set_clause = ", ".join(f"{k} = %s" for k in fields)
     execute_query(
         f"UPDATE booking_restrictions SET {set_clause} WHERE consumer_type = %s",
@@ -203,7 +175,7 @@ def update_restriction(consumer_type: str, body: RestrictionUpdate,
 def audit_log(
     page:      int           = Query(1,  ge=1),
     page_size: int           = Query(20, ge=1, le=100),
-    _=Depends(get_current_admin),
+    _=Depends(require_superadmin),
 ):
     total  = execute_query("SELECT COUNT(*) AS t FROM audit_log")[0]["t"]
     offset = (page - 1) * page_size
@@ -216,18 +188,23 @@ def audit_log(
     return {"total": total, "page": page, "page_size": page_size, "results": rows}
 
 @router.patch("/consumers/{consumer_id}/kyc")
-def admin_update_kyc(consumer_id: int, body: KYCUpdate, _=Depends(get_current_admin)):
+def admin_update_kyc(consumer_id: int, body: KYCUpdate, user=Depends(operator)):
     try:
         from app.consumers.service import update_kyc_status
+        rows=execute_query("SELECT agency_id FROM consumers WHERE consumer_id=%s",(consumer_id,))
+        if not rows:
+            raise HTTPException(404,"Consumer not found.")
+        scope(user,rows[0]["agency_id"])
         record = update_kyc_status(consumer_id, body.status)
         if not record:
             raise HTTPException(404, "Consumer not found.")
+        audit(user,"kyc_"+body.status,"consumer",consumer_id)
         return record
     except Exception as e:
         raise HTTPException(500, f"Database error: {e}")
 
 @router.get("/demand-forecast")
-def demand_forecast(_=Depends(get_current_admin)):
+def demand_forecast(_=Depends(require_superadmin)):
     """
     Predict demand for the next 7 days based on recent booking trends and give crisis warnings/recommendations.
     """
@@ -249,7 +226,7 @@ def demand_forecast(_=Depends(get_current_admin)):
         avg_daily = sum(float(h["qty"]) for h in history) / len(history)
     else:
         # Fallback default if no history is present (e.g. fresh database)
-        avg_daily = 8.5
+        avg_daily = 0
         
     # Get total available stock across all agencies
     stock_rows = execute_query("SELECT SUM(available_cylinders) AS total FROM vw_agency_stock")

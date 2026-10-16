@@ -69,7 +69,7 @@ def consumer_login(request: Request, body: ConsumerLogin):
 
 @router.get("/consumer/me")
 def consumer_me(current=Depends(service.get_current_consumer)):
-    current.pop("email", None)
+    current.pop("password_hash", None)
     return current
 
 class AgentLoginBody(BaseModel):
@@ -106,7 +106,8 @@ def agent_register(body: AgentRegisterBody):
         token = service.create_agent_token(agent["agent_id"])
         return {"access_token": token, "token_type": "bearer",
                 "agent_id": agent["agent_id"], "full_name": agent["full_name"],
-                "phone": agent["phone"], "agency_id": agent["agency_id"]}
+                "phone": agent["phone"], "agency_id": agent["agency_id"],
+                "approval_status": agent.get("approval_status", "pending")}
     except ValueError as e:
         raise HTTPException(400, str(e))
 

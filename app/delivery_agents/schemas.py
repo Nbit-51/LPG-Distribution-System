@@ -1,33 +1,26 @@
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional
 from datetime import datetime
-from enum import Enum
+from typing import Literal, Optional
 
-class DeliveryStatus(str, Enum):
-    pending = "pending"
-    allocated = "allocated"
-    out_for_delivery = "out_for_delivery"
-    delayed = "delayed"
-    customer_not_home = "customer_not_home"
-    delivered = "delivered"
-    cancelled = "cancelled"
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-class DeliveryAgentCreate(BaseModel):
-    full_name: str = Field(..., max_length=100)
-    phone: str = Field(..., max_length=15)
-    agency_id: int
-    password: str
+
+class InputModel(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+
+class DeliveryAgentCreate(InputModel):
+    full_name: str = Field(min_length=2, max_length=100)
+    phone: str = Field(pattern=r"^\+?[0-9]{8,15}$")
+    agency_id: int = Field(gt=0)
+    password: str = Field(min_length=8, max_length=72)
 
     @field_validator("full_name")
     @classmethod
-    def clean_full_name(cls, value: str) -> str:
-        value = " ".join(value.strip().split())
-        if not value:
-            raise ValueError("Delivery agent name is required.")
-        allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ .'-")
-        if not value[0].isalpha() or any(ch not in allowed for ch in value):
-            raise ValueError("Use a clean English name with letters, spaces, dot, apostrophe, or hyphen only.")
-        return value
+    def clean_name(cls, value):
+        if any(ord(c) < 32 for c in value):
+            raise ValueError("Name cannot contain control characters.")
+        return " ".join(value.split())
+
 
 class DeliveryAgentResponse(BaseModel):
     agent_id: int
@@ -35,22 +28,54 @@ class DeliveryAgentResponse(BaseModel):
     phone: str
     agency_id: int
     is_active: bool
+    approval_status: str
+    availability: bool
     created_at: datetime
+    reviewed_at: Optional[datetime] = None
+    review_reason: Optional[str] = None
 
-    model_config = {"from_attributes": True}
 
-class AgentLogin(BaseModel):
-    phone: str
-    password: str
+class AgentReview(InputModel):
+    approval_status: Literal["approved", "rejected", "suspended", "pending"] = Field(validation_alias=AliasChoices("status", "approval_status"))
+    reason: str = Field(default="Reviewed by administrator.", min_length=3, max_length=1000)
 
-class DeliveryStatusUpdate(BaseModel):
-    status: DeliveryStatus
 
-class DeliveryInstructionsUpdate(BaseModel):
-    delivery_instructions: str
+class AvailabilityUpdate(InputModel):
+    available: bool
 
-class ChatMessageCreate(BaseModel):
-    message: str
+
+class DeliveryStatusUpdate(InputModel):
+    status: Literal["agent_accepted", "agent_rejected", "reassignment_required", "out_for_delivery", "failed", "delivered", "delayed", "customer_not_home"]
+    reason: Optional[str] = Field(default=None, max_length=1000)
+
+
+class DeliveryInstructionsUpdate(InputModel):
+    delivery_instructions: str = Field(max_length=1000)
+
+
+class ConsumerApproval(InputModel):
+    approved: bool
+    reason: Optional[str] = Field(default=None, max_length=1000)
+
+
+class Reason(InputModel):
+    reason: str = Field(min_length=3, max_length=1000)
+
+
+class AssignmentCreate(InputModel):
+    agent_id: int = Field(gt=0)
+    reason: Optional[str] = Field(default=None, max_length=1000)
+
+
+class VerificationComplete(InputModel):
+    method: Literal["otp", "qr"] = "otp"
+    code: str = Field(min_length=6, max_length=250)
+    assignment_id: int = Field(gt=0)
+
+
+class ChatMessageCreate(InputModel):
+    message: str = Field(min_length=1, max_length=2000)
+
 
 class ChatMessageResponse(BaseModel):
     chat_id: int
@@ -59,22 +84,3 @@ class ChatMessageResponse(BaseModel):
     sender_name: str
     message: str
     created_at: datetime
-
-    model_config = {"from_attributes": True}
-
-class BookingDeliveryDetail(BaseModel):
-    booking_id: int
-    consumer_id: int
-    agency_id: int
-    cylinders_requested: int
-    booking_date: datetime
-    status: str
-    delivery_status: Optional[str] = None
-    delivery_instructions: Optional[str] = None
-    consumer_name: str
-    consumer_phone: str
-    consumer_address: str
-    agency_name: str
-    route_cluster: Optional[str] = None
-
-    model_config = {"from_attributes": True}

@@ -12,9 +12,28 @@ build/
 venv/
 env/
 .venv/
+.venv-*/
 
 # Environment variables
 .env
+.env.*
+!.env.example
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+node_modules/
+test-results/
+playwright-report/
+artifacts/
+uploads/
+private_uploads/
+*.sqlite
+*.sqlite3
+scratch/
+*.pem
+*.key
 
 # IDE
 .vscode/

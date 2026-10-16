@@ -1,9 +1,6 @@
-import warnings
-warnings.filterwarnings("ignore", ".*error reading bcrypt version.*")
-
 from datetime import datetime, timedelta, timezone
 from jose import JWTError, jwt
-from passlib.context import CryptContext
+import bcrypt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 import re
@@ -13,13 +10,24 @@ from collections import defaultdict
 from app.database import execute_query
 from app.config import settings
 
-pwd_context   = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 ALGORITHM     = "HS256"
 TOKEN_EXPIRE_H = 12
 
-def hash_password(p): return pwd_context.hash(p)
-def verify_password(plain, hashed): return pwd_context.verify(plain, hashed)
+def hash_password(password):
+    encoded=password.encode("utf-8")
+    if len(encoded)>72:
+        raise ValueError("Password must be at most 72 UTF-8 bytes.")
+    return bcrypt.hashpw(encoded,bcrypt.gensalt()).decode("ascii")
+
+
+def verify_password(plain, hashed):
+    if not isinstance(plain,str) or not isinstance(hashed,str) or len(plain.encode("utf-8"))>72:
+        return False
+    try:
+        return bcrypt.checkpw(plain.encode("utf-8"),hashed.encode("ascii"))
+    except (ValueError,UnicodeError):
+        return False
 
 # Cybersecurity: Password Strength Checker
 def validate_password_strength(password: str) -> None:
@@ -42,7 +50,7 @@ MAX_FAILED_ATTEMPTS = 5
 
 def check_brute_force_lockout(username_or_phone: str, ip: str = None):
     now = time.time()
-    
+
     if username_or_phone:
         attempts = FAILED_LOGINS[username_or_phone]
         recent_attempts = [t for t in attempts if now - t < LOCKOUT_DURATION]
@@ -53,7 +61,7 @@ def check_brute_force_lockout(username_or_phone: str, ip: str = None):
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Too many failed login attempts. Account temporarily locked. Please try again in {remaining} seconds."
             )
-            
+
     if ip:
         ip_attempts = IP_FAILED_LOGINS[ip]
         recent_ip_attempts = [t for t in ip_attempts if now - t < LOCKOUT_DURATION]
@@ -80,6 +88,7 @@ def clear_failed_logins(username_or_phone: str, ip: str = None):
 
 def create_access_token(data: dict) -> str:
     payload = data.copy()
+    payload["iat"] = datetime.now(timezone.utc).timestamp()
     payload["exp"] = datetime.now(timezone.utc) + timedelta(hours=TOKEN_EXPIRE_H)
     return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
 
@@ -108,16 +117,17 @@ def get_current_admin(token: str = Depends(oauth2_scheme)):
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
         sub = payload.get("sub", "")
-        if sub.startswith("consumer:"):
+        if not isinstance(sub, str) or not sub.isdecimal():
             raise exc
         admin_id = sub
         if not admin_id:
             raise exc
-    except JWTError:
+    except (JWTError, ValueError, TypeError):
         raise exc
     admin = get_admin_by_id(int(admin_id))
     if not admin:
         raise exc
+    validate_token_user(payload, admin)
     return admin
 
 def require_superadmin(admin=Depends(get_current_admin)):
@@ -151,6 +161,12 @@ def get_consumer_by_id_auth(consumer_id):
     return rows[0] if rows else None
 
 def register_consumer_account(full_name, phone, address, password, consumer_type, agency_id, email=None):
+    if consumer_type not in ("domestic", "essential", "commercial"):
+        raise ValueError("Unknown consumer type.")
+    if not re.fullmatch(r"[0-9]{10,15}", phone) or not full_name.strip() or not address.strip():
+        raise ValueError("Provide a name, address and valid phone number.")
+    if not execute_query("SELECT agency_id FROM agencies WHERE agency_id=%s AND is_active=TRUE", (agency_id,)):
+        raise ValueError("Select an active agency.")
     existing = execute_query("SELECT consumer_id, full_name FROM consumers WHERE phone=%s", (phone,))
     if existing:
         raise ValueError(
@@ -202,6 +218,7 @@ def get_current_consumer(token: str = Depends(oauth2_scheme)):
     consumer = get_consumer_by_id_auth(consumer_id)
     if not consumer:
         raise exc
+    validate_token_user(payload, consumer)
     return consumer
 
 def create_agent_token(agent_id):
@@ -220,6 +237,15 @@ def get_current_agent(token: str = Depends(oauth2_scheme)):
         raise exc
     from app.delivery_agents.service import get_agent_by_id
     agent = get_agent_by_id(agent_id)
-    if not agent:
+    if not agent or not agent.get("is_active"):
         raise exc
-    return agent
+    validate_token_user(payload, agent)
+    return agent
+
+def validate_token_user(payload, user):
+    changed = user.get("password_changed_at")
+    if changed:
+        if changed.tzinfo is None:
+            changed = changed.replace(tzinfo=timezone.utc)
+        if payload.get("iat", 0) < changed.timestamp():
+            raise HTTPException(401, "Password changed. Sign in again.")
