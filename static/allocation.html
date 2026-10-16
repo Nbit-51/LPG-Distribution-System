@@ -1,73 +1,98 @@
-﻿<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Allocation - LPG System</title><link rel="stylesheet" href="/static/css/main.css"></head><body><div class="app-shell">  <div id="sidebar-mount"></div>  <main class="main-content">    <div class="page-header">      <div><h1 class="page-title">Allocation Engine</h1><p class="page-subtitle">Priority-based distribution &amp; crisis management</p></div>    </div>    <div id="crisis-banner"></div>    <div class="card" style="margin-bottom:24px">      <div class="card-header"><h3 class="card-title">Priority Order</h3></div>      <div style="display:flex;flex-direction:column;gap:12px">        <div style="display:flex;align-items:center;gap:16px;padding:14px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px">          <div style="width:40px;height:40px;background:#16a34a;color:white;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex-shrink:0">1</div>          <div><div style="font-weight:600">Domestic Consumers</div><div style="font-size:12px;color:#64748b">Households — processed first regardless of stock</div></div>          <span class="badge badge-domestic" style="margin-left:auto">domestic</span>        </div>        <div style="display:flex;align-items:center;gap:16px;padding:14px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px">          <div style="width:40px;height:40px;background:#2563eb;color:white;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex-shrink:0">2</div>          <div><div style="font-weight:600">Essential Services</div><div style="font-size:12px;color:#64748b">Hospitals, schools, emergency — second priority</div></div>          <span class="badge badge-essential" style="margin-left:auto">essential</span>        </div>        <div style="display:flex;align-items:center;gap:16px;padding:14px;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px">          <div style="width:40px;height:40px;background:#ea580c;color:white;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex-shrink:0">3</div>          <div><div style="font-weight:600">Commercial Users</div><div style="font-size:12px;color:#64748b">Restaurants, hotels — allocated from remaining stock</div></div>          <span class="badge badge-commercial" style="margin-left:auto">commercial</span>        </div>      </div>    </div>    <div class="grid-2" style="margin-bottom:24px">      <div class="card">        <div class="card-header"><h3 class="card-title">Run Allocation</h3></div>        <p style="font-size:13px;color:#64748b;margin-bottom:16px">Process all pending bookings using priority rules.</p>        <div class="form-group"><label class="form-label">Agency (optional)</label><select id="alloc-agency" class="form-control"><option value="">All Agencies</option></select></div>        <button class="btn btn-primary" style="width:100%" onclick="runAllocation()">Run Priority Allocation</button>        <div id="alloc-result" style="margin-top:14px;display:none;padding:12px;background:#f8fafc;border-radius:6px;font-family:monospace;font-size:12px"></div>      </div>      <div class="card">        <div class="card-header"><h3 class="card-title">Crisis Mode</h3></div>        <p style="font-size:13px;color:#64748b;margin-bottom:16px">When active, commercial allocations are suspended.</p>        <div class="form-group"><label class="form-label">Agency</label><select id="crisis-agency" class="form-control"><option value="1">Default Agency</option></select></div>        <div class="form-group"><label class="form-label">Reason</label><textarea id="crisis-reason" class="form-control" rows="2" placeholder="e.g. Severe supply shortage"></textarea></div>        <div style="display:flex;gap:10px">          <button class="btn btn-danger" style="flex:1" onclick="setCrisis(true)">Activate Crisis</button>          <button class="btn btn-success" style="flex:1" onclick="setCrisis(false)">Deactivate</button>        </div>      </div>    </div>    <div class="card">      <div class="card-header"><h3 class="card-title">Allocation History</h3><button class="btn btn-sm btn-outline" onclick="loadHistory()">Refresh</button></div>      <div class="table-wrap">        <table class="table">          <thead><tr><th>Booking</th><th>Consumer</th><th>Type</th><th>Agency</th><th>Cylinders</th><th>Priority</th><th>Date</th></tr></thead>          <tbody id="history-body"><tr><td colspan="7" class="table-empty">Loading...</td></tr></tbody>        </table>      </div>    </div>  </main></div><div id="toast-container"></div><script src="/static/js/utils.js"></script><script src="/static/js/layout.js"></script><script>
-if (!requireAuth()) {}
-else { renderSidebar('allocation'); loadPage(); loadHistory(); }
-
-async function loadPage() {
-  try {
-    const [agencyData, ov] = await Promise.all([
-      api.get('/agencies/?page_size=100'),
-      api.get('/admin/overview').catch(()=>({}))
-    ]);
-    const agencies = agencyData.results || [];
-    const opts = agencies.map(a => `<option value="${a.agency_id}">${a.agency_name}</option>`).join('');
-    document.getElementById('alloc-agency').innerHTML = '<option value="">All Agencies</option>' + opts;
-    document.getElementById('crisis-agency').innerHTML = opts;
-    const banner = document.getElementById('crisis-banner');
-    banner.innerHTML = ov.crisis_active ? '<div style="background:#fee2e2;color:#991b1b;padding:12px;border-radius:8px;margin-bottom:20px"><strong>CRISIS MODE ACTIVE</strong> — Commercial allocation is currently suspended.</div>' : '';
-  } catch(e) { toast(e.message, 'error'); }
-}
-
-async function loadHistory() {
-  try {
-    const data = await api.get('/allocation/history?page_size=30').catch(()=>({results:[]}));
-    const rows = data.results || [];
-    document.getElementById('history-body').innerHTML = rows.length ? rows.map(a => `<tr>
-      <td>#${a.booking_id}</td>
-      <td>${a.consumer_name||'--'}</td>
-      <td><span class="badge badge-${a.consumer_type||'domestic'}">${a.consumer_type||'--'}</span></td>
-      <td>${a.agency_name||'--'}</td>
-      <td>${a.cylinders_allocated||a.cylinders_requested||'--'}</td>
-      <td>${a.priority_rank||'--'}</td>
-      <td>${fmtDate(a.allocated_at||a.created_at)}</td>
-    </tr>`).join('') : '<tr><td colspan="7" class="table-empty">No allocation history</td></tr>';
-  } catch(e) {
-    document.getElementById('history-body').innerHTML = '<tr><td colspan="7" class="table-empty">Could not load history</td></tr>';
-  }
-}
-
-async function runAllocation() {
-  const agencyId = document.getElementById('alloc-agency').value;
-  const resultEl = document.getElementById('alloc-result');
-  resultEl.style.display = 'block';
-  resultEl.style.color = '#64748b';
-  resultEl.textContent = 'Running allocation engine...';
-  try {
-    const data = await api.post('/allocation/run/' + (agencyId || 1), {});
-    resultEl.style.color = '#16a34a';
-    resultEl.textContent = 'Allocation complete\nProcessed: ' + (data.processed||0) + '\nAllocated: ' + (data.allocated||0) + ' cylinders\nSkipped: ' + (data.skipped||0);
-    toast('Allocation completed', 'success');
-    loadHistory();
-  } catch(e) {
-    resultEl.style.color = '#dc2626';
-    resultEl.textContent = 'Error: ' + e.message;
-    toast(e.message, 'error');
-  }
-}
-
-async function setCrisis(activate) {
-  const id = parseInt(document.getElementById('crisis-agency').value) || 1;
-  const reason = document.getElementById('crisis-reason').value.trim() || (activate ? 'Manual activation' : 'Manual deactivation');
-  try {
-    if (activate) {
-      await api.post('/allocation/crisis/' + id + '/activate', {threshold_cylinders: 50, notes: reason});
-      toast('Crisis mode activated', 'warning');
-    } else {
-      await api.post('/allocation/crisis/' + id + '/resolve', {});
-      toast('Crisis mode deactivated', 'success');
-    }
-    loadPage();
-  } catch(e) { toast(e.message, 'error'); }
-}
-</script>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Allocation | LPG System</title>
+  <link rel="stylesheet" href="/static/css/main.css?v=20261016-rebuild">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.31.0/dist/tabler-icons.min.css">
+  <style>
+    .allocation-page { min-width: 0; }
+    .allocation-section { padding: 22px 0; border-top: 1px solid var(--border-light, #3b4042); }
+    .allocation-heading, .allocation-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px; margin-bottom: 16px; }
+    .allocation-heading h2 { margin: 0; font-size: 18px; }
+    .allocation-scope { display: grid; grid-template-columns: minmax(160px, 420px) auto; align-items: end; gap: 14px; }
+    .allocation-scope .form-group { margin: 0; }
+    .allocation-message { padding: 12px 0; color: var(--text-dark, #acb7b1); overflow-wrap: anywhere; min-height: 42px; }
+    .allocation-message[data-tone="error"] { color: #f5a3a3; }
+    .allocation-message[data-tone="success"] { color: #65d5b4; }
+    .allocation-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; margin: 20px 0; }
+    .allocation-metric { border-left: 2px solid #4d756a; padding-left: 12px; }
+    .allocation-metric dt { font-size: 12px; color: var(--text-dark, #acb7b1); }
+    .allocation-metric dd { margin: 4px 0 0; font-size: 24px; font-variant-numeric: tabular-nums; }
+    .allocation-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 30px; }
+    .allocation-columns > section { min-width: 0; }
+    .allocation-threshold { max-width: 220px; }
+    .allocation-crisis { padding: 12px 0; font-weight: 600; }
+    .allocation-crisis[data-active="true"] { color: #f5c67c; }
+    .allocation-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    .allocation-actions .btn { min-height: 40px; white-space: normal; }
+    .allocation-icon { min-width: 40px; min-height: 40px; padding: 8px; }
+    .allocation-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 14px; }
+    .allocation-result { border-top: 1px solid var(--border-light, #3b4042); padding-top: 18px; margin-top: 22px; }
+    .allocation-result h3 { font-size: 16px; margin: 0 0 14px; }
+    .allocation-table { min-width: 640px; }
+    .allocation-page td, .allocation-page th { overflow-wrap: anywhere; }
+    .allocation-page textarea { min-height: 86px; resize: vertical; }
+    .allocation-page button:disabled { opacity: .5; cursor: not-allowed; }
+    .allocation-page [hidden] { display: none !important; }
+    @media (max-width: 900px) { .allocation-columns { grid-template-columns: 1fr; gap: 0; } }
+    @media (max-width: 520px) { .allocation-scope { grid-template-columns: 1fr auto; } .allocation-metrics { gap: 12px; } .allocation-metric dd { font-size: 21px; } }
+  </style>
+</head>
+<body>
+<div class="app-shell">
+  <div id="sidebar-mount"></div>
+  <main class="main-content allocation-page">
+    <header class="page-header">
+      <div><h1 class="page-title">Allocation Engine</h1><p class="page-subtitle" id="account-scope">Verifying administrator access...</p></div>
+      <a class="btn btn-outline" href="/simulator-page"><i class="ti ti-flask" aria-hidden="true"></i> Algorithm Lab</a>
+    </header>
+    <div id="page-message" class="allocation-message" role="status" aria-live="polite"></div>
+    <section class="allocation-section" aria-labelledby="agency-title">
+      <div class="allocation-heading"><h2 id="agency-title">Agency</h2></div>
+      <div class="allocation-scope">
+        <div class="form-group"><label class="form-label" for="agency-select">Operational agency</label><select id="agency-select" class="form-control" disabled><option value="">Select an agency</option></select></div>
+        <button id="refresh-agency" class="btn btn-outline allocation-icon" title="Refresh selected agency" aria-label="Refresh selected agency" disabled><i class="ti ti-refresh" aria-hidden="true"></i></button>
+      </div>
+      <dl class="allocation-metrics">
+        <div class="allocation-metric"><dt>Pending cylinders</dt><dd id="metric-demand">Not loaded</dd></div>
+        <div class="allocation-metric"><dt>Available cylinders</dt><dd id="metric-supply">Not loaded</dd></div>
+        <div class="allocation-metric"><dt>Shortage</dt><dd id="metric-shortage">Not loaded</dd></div>
+      </dl>
+    </section>
+    <div class="allocation-columns">
+      <section class="allocation-section" aria-labelledby="run-title">
+        <div class="allocation-heading"><h2 id="run-title">Run Allocation</h2></div>
+        <button id="run-allocation" class="btn btn-primary" disabled><i class="ti ti-player-play" aria-hidden="true"></i> Run Priority Allocation</button>
+        <div id="allocation-result" class="allocation-result" hidden aria-live="polite">
+          <h3>Allocation Result</h3><p id="allocation-result-message"></p>
+          <div class="table-wrap"><table class="table"><tbody id="allocation-result-summary"></tbody></table></div>
+          <div class="table-wrap"><table class="table allocation-table"><thead><tr><th>Booking</th><th>Consumer</th><th>Reserved Now</th><th>Requested</th><th>Decision</th></tr></thead><tbody id="allocation-decisions"></tbody></table></div>
+        </div>
+      </section>
+      <section class="allocation-section" aria-labelledby="crisis-title">
+        <div class="allocation-heading"><h2 id="crisis-title">Crisis Mode</h2></div>
+        <div id="crisis-status" class="allocation-crisis" role="status">Select an agency.</div>
+        <div class="form-group allocation-threshold"><label class="form-label" for="crisis-threshold">Threshold (cylinders)</label><input id="crisis-threshold" class="form-control" type="number" min="0" max="1000000000" step="1" disabled></div>
+        <div class="form-group"><label class="form-label" for="crisis-reason">Activation reason</label><textarea id="crisis-reason" class="form-control" rows="2" minlength="5" maxlength="2000" disabled></textarea></div>
+        <div class="allocation-actions"><button id="activate-crisis" class="btn btn-danger" disabled>Activate Crisis</button><button id="resolve-crisis" class="btn btn-outline" disabled>Resolve Crisis</button></div>
+      </section>
+    </div>
+    <section class="allocation-section" aria-labelledby="policy-title">
+      <div class="allocation-heading"><h2 id="policy-title">Active Policy</h2><span id="policy-version" class="text-muted"></span></div>
+      <div class="table-wrap"><table class="table"><thead><tr><th>Consumer Class</th><th>Base Rank</th><th>Booking Limit</th><th>Crisis Cap</th></tr></thead><tbody id="policy-body"><tr><td colspan="4" class="table-empty">Select an agency.</td></tr></tbody></table></div>
+    </section>
+    <section class="allocation-section" aria-labelledby="history-title">
+      <div class="allocation-heading"><h2 id="history-title">Allocation History</h2><button id="refresh-history" class="btn btn-outline allocation-icon" title="Refresh allocation history" aria-label="Refresh allocation history" disabled><i class="ti ti-refresh" aria-hidden="true"></i></button></div>
+      <div class="table-wrap"><table class="table allocation-table"><thead><tr><th>Booking</th><th>Consumer</th><th>Class</th><th>Agency</th><th>Cylinders</th><th>Priority Score</th><th>Allocated</th></tr></thead><tbody id="history-body"><tr><td colspan="7" class="table-empty">Select an agency.</td></tr></tbody></table></div>
+      <div class="allocation-pagination"><span id="history-range" class="text-muted"></span><button id="history-previous" class="btn btn-outline allocation-icon" title="Previous history page" aria-label="Previous history page" disabled><i class="ti ti-chevron-left" aria-hidden="true"></i></button><button id="history-next" class="btn btn-outline allocation-icon" title="Next history page" aria-label="Next history page" disabled><i class="ti ti-chevron-right" aria-hidden="true"></i></button></div>
+    </section>
+  </main>
+</div>
+<div id="toast-container"></div>
+<script src="/static/js/utils.js?v=20261016-rebuild"></script>
+<script src="/static/js/layout.js?v=20261016-rebuild"></script>
+<script src="/static/js/allocation-page.js?v=20261016-rebuild"></script>
 </body>
 </html>

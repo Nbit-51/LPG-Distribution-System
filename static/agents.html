@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Delivery Agents - LPG System</title>
-<link rel="stylesheet" href="/static/css/main.css">
+<link rel="stylesheet" href="/static/css/main.css?v=20261016-rebuild">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -149,7 +149,7 @@
 <div class="modal-overlay" id="tracker-modal">
   <div class="modal-content" style="max-width: 600px;">
     <div class="modal-header">
-      <span style="font-weight:600" id="tracker-modal-title">Agent Profile & Live Tracking</span>
+      <span style="font-weight:600" id="tracker-modal-title">Agent profile</span>
       <button onclick="closeAgentTracker()" style="background:none;border:none;color:rgba(221,221,240,0.5);font-size:20px;cursor:pointer"><i class="ti ti-x"></i></button>
     </div>
     <div class="modal-body" style="padding: 16px;">
@@ -174,7 +174,7 @@
       
       <!-- Live Map container -->
       <div class="form-group">
-         <label>Live Tracking Map</label>
+         <label>Agency location</label>
          <div id="agent-leaflet-map" style="height:220px; border-radius:10px; border:1px solid rgba(255,255,255,0.08); background:#0c0e18; overflow:hidden; position:relative;"></div>
       </div>
       
@@ -201,8 +201,8 @@
 
 <div id="toast-container"></div>
 
-<script src="/static/js/utils.js"></script>
-<script src="/static/js/layout.js"></script>
+<script src="/static/js/utils.js?v=20261016-rebuild"></script>
+<script src="/static/js/layout.js?v=20261016-rebuild"></script>
 <script>
 requireAuth();
 renderSidebar('agents');
@@ -226,8 +226,7 @@ function escapeHtml(value) {
 function hasBadAgentName(name) {
   var value = String(name || '').trim();
   if (!value) return true;
-  if (/agent\s*#?\d+/i.test(value)) return false;
-  return !/^[A-Za-z][A-Za-z .'-]{1,79}$/.test(value);
+  return !/\p{L}/u.test(value) || !/^[\p{L}\p{M} .'-]{1,100}$/u.test(value);
 }
 
 function cleanAgentName(agent) {
@@ -242,7 +241,7 @@ async function loadAgents() {
     }
     
     var rawAgents = await api.get('/admin/delivery-agents/metrics');
-    var agents = (rawAgents || []).filter(function(a) { return !hasBadAgentName(a.full_name); });
+    var agents = rawAgents || [];
     var tbody = document.getElementById('agents-tbody');
     
     var totalFleet = agents.length;
@@ -281,7 +280,7 @@ async function loadAgents() {
       var displayName = cleanAgentName(a);
       var agentForModal = Object.assign({}, a, { full_name: displayName });
       var agentJson = escapeHtml(JSON.stringify(agentForModal));
-      var trackBtn = '<button class="btn btn-sm btn-outline" style="color:var(--accent); border-color:var(--accent); display:inline-flex; align-items:center; gap:4px;" onclick="openAgentTracker(' + agentJson + ')"><i class="ti ti-map-pin"></i> View Tracker</button>';
+      var trackBtn = '<button class="btn btn-sm btn-outline" style="color:var(--accent); border-color:var(--accent); display:inline-flex; align-items:center; gap:4px;" onclick="openAgentTracker(' + agentJson + ')"><i class="ti ti-user"></i> Details</button>';
       
       var starRating = a.average_rating > 0 ? 
         '<span style="color:#fbbf24; font-weight:600;">' + a.average_rating.toFixed(1) + ' ★</span>' : 
@@ -342,7 +341,7 @@ async function submitAddAgent() {
   }
 
   if (hasBadAgentName(name)) {
-    toast('Use a clean English name with letters, spaces, dot, apostrophe, or hyphen only.', 'error');
+    toast('Use a name with letters, spaces, apostrophes or hyphens.', 'error');
     return;
   }
 
@@ -420,8 +419,12 @@ function initTrackerMap(agent) {
   }
   
   var agency = agenciesCache.find(function(ag) { return ag.agency_id === agent.agency_id; });
-  var agencyLat = agency && agency.latitude ? parseFloat(agency.latitude) : 12.9716;
-  var agencyLng = agency && agency.longitude ? parseFloat(agency.longitude) : 77.5946;
+  if (!agency || agency.latitude == null || agency.longitude == null) {
+    document.getElementById('agent-leaflet-map').textContent = 'Agency coordinates are unavailable. Live agent location is not being shared.';
+    return;
+  }
+  var agencyLat = parseFloat(agency.latitude);
+  var agencyLng = parseFloat(agency.longitude);
   
   trackingMap = L.map('agent-leaflet-map').setView([agencyLat, agencyLng], 14);
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -451,42 +454,8 @@ function initTrackerMap(agent) {
   
   L.marker([agencyLat, agencyLng], {icon: agencyIcon})
     .addTo(trackingMap)
-    .bindPopup('<b>' + (agent.agency_name || 'Agency Base') + '</b><br/>Agency Home Base')
+    .bindPopup('<b>' + escapeHtml(agent.agency_name || 'Agency') + '</b><br/>Agency location only. No live agent location is shared.')
     .openPopup();
-    
-  if (agent.current_status === 'active_delivery') {
-    var destLat = agencyLat + 0.008;
-    var destLng = agencyLng + 0.008;
-    
-    destinationMarker = L.marker([destLat, destLng], {icon: homeIcon})
-      .addTo(trackingMap)
-      .bindPopup('<b>Customer Destination</b>');
-      
-    routeLine = L.polyline([[agencyLat, agencyLng], [destLat, destLng]], {
-      color: '#10b981', 
-      weight: 4, 
-      opacity: 0.7, 
-      dashArray: '8, 8'
-    }).addTo(trackingMap);
-    
-    agentMarker = L.marker([agencyLat, agencyLng], {icon: bicycleIcon}).addTo(trackingMap);
-    
-    var startTime = Date.now();
-    var duration = 15000;
-    
-    trackingInterval = setInterval(function() {
-      var elapsed = (Date.now() - startTime) % duration;
-      var progress = elapsed / duration;
-      
-      var curLat = agencyLat + (destLat - agencyLat) * progress;
-      var curLng = agencyLng + (destLng - agencyLng) * progress;
-      var wiggle = 0.0003 * Math.sin(progress * Math.PI * 6);
-      
-      agentMarker.setLatLng([curLat + wiggle, curLng + wiggle]);
-    }, 100);
-  } else {
-    agentMarker = L.marker([agencyLat, agencyLng], {icon: bicycleIcon}).addTo(trackingMap);
-  }
 }
 
 loadAgents();
