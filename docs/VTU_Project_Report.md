@@ -1,3 +1,9 @@
+> Historical academic report, retained for reference. It predates the rebuild.
+> Policy/compliance language, benchmark figures and implementation descriptions
+> below are not verified claims about the current platform. Use README.md and
+> the operator runbook for current behavior; no government affiliation, statutory
+> compliance or production performance guarantee is asserted by this project.
+
 # VISVESVARAYA TECHNOLOGICAL UNIVERSITY, BELAGAVI
 
 ---

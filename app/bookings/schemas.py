@@ -1,41 +1,40 @@
-from pydantic import BaseModel, field_validator
-from typing import Optional
 from datetime import date, datetime
 from enum import Enum
+from typing import Optional, Literal
+from pydantic import BaseModel, Field, AliasChoices, ConfigDict
 
 
 class BookingStatus(str, Enum):
-    pending   = "pending"
-    approved  = "approved"
+    pending = "pending"
+    approved = "approved"
     allocated = "allocated"
     cancelled = "cancelled"
 
 
 class DeliveryStatus(str, Enum):
-    pending          = "pending"
+    pending = "pending"
     out_for_delivery = "out_for_delivery"
-    delivered        = "delivered"
-    failed           = "failed"
+    delivered = "delivered"
+    failed = "failed"
 
 
 class BookingCreate(BaseModel):
-    consumer_id:         int
-    agency_id:           int
-    cylinders_requested: int
-    booking_date:        date
-    payment_method:      Optional[str] = "COD"
-    delivery_tier:       Optional[str] = "standard"
-
-    @field_validator("cylinders_requested")
-    @classmethod
-    def at_least_one(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError("cylinders_requested must be at least 1.")
-        return v
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    consumer_id: Optional[int] = Field(None, gt=0)
+    agency_id: Optional[int] = Field(None, gt=0)
+    cylinders_requested: int = Field(1, strict=True, ge=1, le=10, validation_alias=AliasChoices("cylinders_requested", "quantity"))
+    booking_date: date = Field(default_factory=date.today, validation_alias=AliasChoices("booking_date", "requested_date"))
+    payment_method: Literal["wallet", "razorpay", "COD"] = "wallet"
+    delivery_tier: Literal["standard", "express"] = "standard"
+    cylinder_type: Optional[Literal["domestic", "essential", "commercial"]] = None
+    address_id: Optional[int] = Field(None, gt=0)
+    delivery_preference: Optional[str] = Field(None, max_length=500)
+    idempotency_key: Optional[str] = Field(None, min_length=8, max_length=100)
+    allow_waitlist: bool = False
 
 
 class BookingCancel(BaseModel):
-    cancellation_reason: Optional[str] = None
+    cancellation_reason: Optional[str] = Field(None, max_length=255, validation_alias=AliasChoices("cancellation_reason", "reason"))
 
 
 class BookingStatusUpdate(BaseModel):
@@ -43,41 +42,23 @@ class BookingStatusUpdate(BaseModel):
 
 
 class BookingResponse(BaseModel):
-    booking_id:              int
-    consumer_id:             int
-    consumer_name:           Optional[str] = None
-    consumer_type:           Optional[str] = None
-    agency_id:               int
-    agency_name:             Optional[str] = None
-    cylinders_requested:     int
-    booking_date:            date
-    status:                  BookingStatus
-    delivery_status:         Optional[str] = None
-    delivered_at:            Optional[datetime] = None
-    cancellation_reason:     Optional[str]      = None
-    delivery_tier:           Optional[str] = None
-    priority_delivery_fee:   Optional[float] = None
-    delivery_agent_rating:   Optional[int] = None
-    delivery_agent_feedback: Optional[str] = None
-    created_at:              datetime
-
-    model_config = {"from_attributes": True}
+    booking_id: int
+    consumer_id: int
+    agency_id: int
+    cylinders_requested: int
+    booking_date: date
+    status: BookingStatus
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True, extra="allow")
 
 
 class BookingListResponse(BaseModel):
-    total:     int
-    page:      int
+    total: int
+    page: int
     page_size: int
-    results:   list[BookingResponse]
+    results: list[BookingResponse]
 
 
 class BookingRateAgent(BaseModel):
-    rating: int
-    feedback: Optional[str] = None
-
-    @field_validator("rating")
-    @classmethod
-    def rating_range(cls, v: int) -> int:
-        if v < 1 or v > 5:
-            raise ValueError("rating must be between 1 and 5.")
-        return v
+    rating: int = Field(ge=1, le=5)
+    feedback: Optional[str] = Field(None, max_length=255)

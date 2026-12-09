@@ -2,47 +2,71 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from typing import List
 from app.invoices.schemas import InvoiceResponse, InvoiceListResponse
 from app.invoices import service
-from app.auth.service import get_current_consumer, get_current_admin
+from app.core.access import principal, admin, scope
+from app.payments.routes import consumer
+from xml.sax.saxutils import escape
 
 router = APIRouter(prefix="/invoices", tags=["Invoices"])
 
 @router.get("/my", response_model=List[InvoiceResponse])
-def get_my_invoices(current_consumer=Depends(get_current_consumer)):
+def get_my_invoices(current_consumer=Depends(consumer)):
     try:
-        return service.get_invoices_by_consumer(current_consumer["consumer_id"])
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return service.get_invoices_by_consumer(current_consumer["id"])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/consumer/{consumer_id}", response_model=List[InvoiceResponse])
-def get_consumer_invoices(consumer_id: int, _=Depends(get_current_admin)):
+def get_consumer_invoices(consumer_id: int, user=Depends(admin)):
+    from app.consumers.service import get_consumer_by_id
+    record = get_consumer_by_id(consumer_id)
+    if not record:
+        raise HTTPException(404, "Consumer not found.")
+    scope(user, record["agency_id"])
     try:
         return service.get_invoices_by_consumer(consumer_id)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/admin", response_model=InvoiceListResponse)
 def get_all_invoices(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    _=Depends(get_current_admin)
+    agency_id: int | None = None,
+    payment_status: str | None = Query(None, max_length=24),
+    search: str | None = Query(None, max_length=100),
+    user=Depends(admin)
 ):
     try:
-        return service.get_all_invoices(page, page_size)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return service.get_all_invoices(page, page_size, scope(user, agency_id), payment_status=payment_status, search=search)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
-@router.get("/{invoice_id}", response_model=InvoiceResponse)
-def get_invoice_detail(invoice_id: int):
-    record = service.get_invoice_by_id(invoice_id)
+
+def authorize_invoice(record, user):
     if not record:
-        raise HTTPException(status_code=404, detail="Invoice not found.")
+        raise HTTPException(404, "Invoice not found.")
+    if user["kind"] == "consumer" and user["id"] == record["consumer_id"]:
+        return record
+    if user["kind"] != "admin":
+        raise HTTPException(403, "Invoice access denied.")
+    scope(user, record["agency_id"])
     return record
 
+
+@router.get("/booking/{booking_id}/pdf")
+def download_booking_invoice(booking_id: int, user=Depends(principal)):
+    record = authorize_invoice(service.get_invoice_by_booking(booking_id), user)
+    return download_invoice_pdf(record["invoice_id"], user)
+
+@router.get("/{invoice_id}", response_model=InvoiceResponse)
+def get_invoice_detail(invoice_id: int, user=Depends(principal)):
+    return authorize_invoice(service.get_invoice_by_id(invoice_id), user)
+
 @router.get("/{invoice_id}/pdf")
-def download_invoice_pdf(invoice_id: int):
-    record = service.get_invoice_by_id(invoice_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Invoice not found.")
+def download_invoice_pdf(invoice_id: int, user=Depends(principal)):
+    record = dict(authorize_invoice(service.get_invoice_by_id(invoice_id), user))
+    for key in ("consumer_name", "agency_name", "invoice_number", "payment_method", "payment_status"):
+        record[key] = escape(str(record.get(key) or ""))
         
     from fastapi.responses import StreamingResponse
     import io
@@ -100,7 +124,7 @@ def download_invoice_pdf(invoice_id: int):
     header_data = [
         [
             Paragraph("<b>SMART LPG SYSTEM</b><br/>Priority-Based Distribution Engine", value_style),
-            Paragraph("<b>TAX INVOICE</b>", title_style)
+            Paragraph("<b>SANDBOX INVOICE</b>", title_style)
         ]
     ]
     header_table = Table(header_data, colWidths=[280, 240])
@@ -120,7 +144,8 @@ def download_invoice_pdf(invoice_id: int):
     story.append(divider)
     story.append(Spacer(1, 12))
 
-    issued_str = record["issued_at"].strftime("%d %b %Y, %H:%M") if record.get("issued_at") else "--"
+    issued = record.get("issued_at")
+    issued_str = issued.strftime("%d %b %Y, %H:%M") if hasattr(issued, "strftime") else str(issued or "--")
     details_data = [
         [Paragraph("<b>Invoice Number:</b>", label_style), Paragraph(record["invoice_number"], value_style),
          Paragraph("<b>Customer Name:</b>", label_style), Paragraph(record["consumer_name"], value_style)],
@@ -140,16 +165,11 @@ def download_invoice_pdf(invoice_id: int):
     
     story.append(Paragraph("Invoice Items", h2_style))
     
-    amount = float(record["amount"])
-    cylinders = int(amount / 850.0) if amount > 0 else 1
+    from decimal import Decimal
+    amount = Decimal(str(record["amount"]))
+    cylinders = record.get("quantity") or "Legacy"
     
-    from app.database import execute_query
-    booking_rows = execute_query(
-        "SELECT priority_delivery_fee FROM bookings WHERE booking_id = %s", (record["booking_id"],)
-    )
-    priority_delivery_fee = 0.00
-    if booking_rows and booking_rows[0]["priority_delivery_fee"]:
-        priority_delivery_fee = float(booking_rows[0]["priority_delivery_fee"])
+    priority_delivery_fee = max(Decimal(str(record["delivery_fee"])) - Decimal("50"), Decimal("0"))
 
     items_data = [
         [
@@ -159,28 +179,28 @@ def download_invoice_pdf(invoice_id: int):
             Paragraph("<b>Total (INR)</b>", label_style)
         ],
         [
-            Paragraph("LPG Cylinder Refill (14.2 kg)", value_style),
+            Paragraph(escape("LPG Cylinder Refill (" + str(record.get("cylinder_type") or "legacy") + ")"), value_style),
             Paragraph(str(cylinders), value_style),
-            Paragraph("Rs. 850.00", value_style),
+            Paragraph(f"Rs. {Decimal(record['unit_price_paise']) / 100:.2f}" if record.get("unit_price_paise") is not None else "Legacy", value_style),
             Paragraph(f"Rs. {amount:.2f}", value_style)
         ],
         [
             Paragraph("CGST (9%)", value_style),
             Paragraph("-", value_style),
             Paragraph("-", value_style),
-            Paragraph(f"Rs. {float(record['cgst']):.2f}", value_style)
+            Paragraph(f"Rs. {Decimal(str(record['cgst'])):.2f}", value_style)
         ],
         [
             Paragraph("SGST (9%)", value_style),
             Paragraph("-", value_style),
             Paragraph("-", value_style),
-            Paragraph(f"Rs. {float(record['sgst']):.2f}", value_style)
+            Paragraph(f"Rs. {Decimal(str(record['sgst'])):.2f}", value_style)
         ],
         [
             Paragraph("Standard Delivery Fee", value_style),
             Paragraph("-", value_style),
             Paragraph("-", value_style),
-            Paragraph("Rs. 50.00", value_style)
+            Paragraph(f"Rs. {Decimal(str(record['delivery_fee'])) - priority_delivery_fee:.2f}", value_style)
         ]
     ]
     
@@ -196,7 +216,7 @@ def download_invoice_pdf(invoice_id: int):
         Paragraph("<b>GRAND TOTAL</b>", label_style),
         Paragraph("", value_style),
         Paragraph("", value_style),
-        Paragraph(f"<b>Rs. {float(record['total_amount']):.2f}</b>", label_style)
+        Paragraph(f"<b>Rs. {Decimal(str(record['total_amount'])):.2f}</b>", label_style)
     ])
     
     items_table = Table(items_data, colWidths=[240, 70, 100, 110])
@@ -216,7 +236,7 @@ def download_invoice_pdf(invoice_id: int):
     
     footer_text = Paragraph(
         "<center>Thank you for using Smart LPG System.<br/>"
-        "This is a computer-generated tax invoice and requires no signature.<br/>"
+        "Sandbox/test accounting only. Not a production tax invoice or proof of real funds.<br/>"
         "For support, file a ticket in the customer portal.</center>",
         value_style
     )
@@ -226,6 +246,6 @@ def download_invoice_pdf(invoice_id: int):
     buffer.seek(0)
     
     headers = {
-        'Content-Disposition': f'attachment; filename="{record["invoice_number"]}.pdf"'
+        'Content-Disposition': f'attachment; filename="invoice-{invoice_id}.pdf"'
     }
     return StreamingResponse(buffer, headers=headers, media_type='application/pdf')

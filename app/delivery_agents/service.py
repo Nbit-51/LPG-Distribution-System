@@ -1,301 +1,200 @@
-from app.database import execute_query
-from app.auth.service import hash_password, verify_password
+from fastapi import HTTPException
+from mysql.connector.errors import IntegrityError
 
-def get_agent_by_id(agent_id: int) -> dict | None:
-    rows = execute_query(
-        "SELECT agent_id, full_name, phone, agency_id, is_active, created_at FROM delivery_agents WHERE agent_id = %s",
-        (agent_id,)
-    )
+from app.core.access import scope
+from app.core.events import audit, notify
+from app.database import execute_query, execute_update, transaction
+from app.delivery import service as delivery
+
+
+AGENT_FIELDS = "agent_id,full_name,phone,agency_id,is_active,approval_status,availability,created_at,reviewed_at,review_reason,password_changed_at"
+
+
+def get_agent_by_id(agent_id):
+    rows = execute_query(f"SELECT {AGENT_FIELDS} FROM delivery_agents WHERE agent_id=%s", (agent_id,))
     return rows[0] if rows else None
 
-def get_agent_by_phone(phone: str) -> dict | None:
-    rows = execute_query(
-        "SELECT * FROM delivery_agents WHERE phone = %s AND is_active = TRUE",
-        (phone,)
-    )
+
+def get_agent_by_phone(phone):
+    rows = execute_query("SELECT * FROM delivery_agents WHERE phone=%s", (phone,))
     return rows[0] if rows else None
 
-def authenticate_agent(phone: str, password: str, ip: str = None) -> dict:
-    from fastapi import HTTPException, status
-    from app.auth.service import check_brute_force_lockout, log_failed_login, clear_failed_logins
+
+def authenticate_agent(phone, password, ip=None):
+    from app.auth.service import check_brute_force_lockout, log_failed_login, clear_failed_logins, verify_password
     check_brute_force_lockout(phone, ip)
     agent = get_agent_by_phone(phone)
     if not agent or not agent.get("password_hash") or not verify_password(password, agent["password_hash"]):
         log_failed_login(phone, ip)
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Incorrect phone number or password.")
+        raise HTTPException(401, "Incorrect phone number or password.")
     clear_failed_logins(phone, ip)
-    return agent
+    status_val = agent.get("approval_status") or "pending"
+    if not agent.get("is_active") or status_val in {"suspended", "rejected"}:
+        detail = f"Your delivery account is {status_val}."
+        if agent.get("review_reason"):
+            detail += f" {agent['review_reason']}"
+        raise HTTPException(403, detail)
+    return {key: value for key, value in agent.items() if key != "password_hash"}
 
-def create_delivery_agent(full_name: str, phone: str, agency_id: int, password: str) -> dict:
-    existing = get_agent_by_phone(phone)
-    if existing:
-        raise ValueError(f"Delivery agent with phone {phone} already exists.")
-    pwd_hash = hash_password(password)
-    agent_id = execute_query(
-        "INSERT INTO delivery_agents (full_name, phone, agency_id, password_hash, is_active) VALUES (%s, %s, %s, %s, TRUE)",
-        (full_name, phone, agency_id, pwd_hash),
-        fetch=False
-    )
-    return get_agent_by_id(agent_id)
 
-def list_delivery_agents(agency_id: int = None) -> list:
-    if agency_id:
-        return execute_query(
-            "SELECT agent_id, full_name, phone, agency_id, is_active, created_at FROM delivery_agents WHERE agency_id = %s",
-            (agency_id,)
-        )
-    return execute_query(
-        "SELECT agent_id, full_name, phone, agency_id, is_active, created_at FROM delivery_agents"
-    )
+def create_delivery_agent(full_name, phone, agency_id, password, actor=None):
+    from app.auth.service import hash_password, validate_password_strength
+    from app.delivery_agents.schemas import DeliveryAgentCreate
+    data = DeliveryAgentCreate(full_name=full_name, phone=phone, agency_id=agency_id, password=password)
+    validate_password_strength(data.password)
+    if len(data.password.encode("utf-8")) > 72:
+        raise ValueError("Password must not exceed 72 UTF-8 bytes.")
+    if actor:
+        scope(actor, data.agency_id)
+    try:
+        with transaction():
+            rows = execute_query("SELECT agency_id,is_active FROM agencies WHERE agency_id=%s FOR UPDATE", (data.agency_id,))
+            if not rows or not rows[0]["is_active"]:
+                raise ValueError("Select an active registered agency.")
+            if get_agent_by_phone(data.phone):
+                raise ValueError("An agent account already uses this phone number.")
+            agent_id = execute_query("""INSERT INTO delivery_agents
+                (full_name,phone,agency_id,password_hash,is_active,approval_status,availability)
+                VALUES (%s,%s,%s,%s,TRUE,'pending',FALSE)""",
+                (data.full_name, data.phone, data.agency_id, hash_password(data.password)), fetch=False)
+            audit(actor or {"kind": "agent", "id": agent_id}, "agent.registered", "delivery_agent", agent_id)
+            delivery.notify_admins(data.agency_id, "Agent approval required", f"Agent #{agent_id} is awaiting verification.")
+            return get_agent_by_id(agent_id)
+    except IntegrityError:
+        raise ValueError("An agent account already uses this phone number.")
 
-def deactivate_delivery_agent(agent_id: int):
-    execute_query("UPDATE delivery_agents SET is_active = FALSE WHERE agent_id = %s", (agent_id,), fetch=False)
 
-def list_agent_bookings(agent_id: int) -> list:
-    # Returns bookings assigned to this agent
-    return execute_query(
-        """SELECT b.*, c.full_name AS consumer_name, c.phone AS consumer_phone, c.address AS consumer_address, a.agency_name
-           FROM bookings b
-           JOIN consumers c ON b.consumer_id = c.consumer_id
-           JOIN agencies  a ON b.agency_id   = a.agency_id
-           WHERE b.agent_id = %s
-           ORDER BY b.updated_at DESC""",
-        (agent_id,)
-    )
+def list_delivery_agents(agency_id=None):
+    where = " WHERE agency_id=%s" if agency_id is not None else ""
+    return execute_query(f"SELECT {AGENT_FIELDS} FROM delivery_agents{where} ORDER BY agent_id DESC", (agency_id,) if where else ())
 
-def get_agent_booking_detail(booking_id: int, agent_id: int) -> dict | None:
-    rows = execute_query(
-        """SELECT b.*, c.full_name AS consumer_name, c.phone AS consumer_phone, c.address AS consumer_address, a.agency_name
-           FROM bookings b
-           JOIN consumers c ON b.consumer_id = c.consumer_id
-           JOIN agencies  a ON b.agency_id   = a.agency_id
-           WHERE b.booking_id = %s AND b.agent_id = %s""",
-        (booking_id, agent_id)
-    )
+
+def review_agent(agent_id, status, reason, actor):
+    if actor.get("kind") != "admin" or actor.get("role") not in {"superadmin", "agency_admin"}:
+        raise HTTPException(403, "Operator access required.")
+    with transaction():
+        rows = execute_query("SELECT * FROM delivery_agents WHERE agent_id=%s FOR UPDATE", (agent_id,))
+        if not rows:
+            raise HTTPException(404, "Agent not found.")
+        agent = rows[0]
+        scope(actor, agent["agency_id"])
+        old = agent["approval_status"]
+        if status == old:
+            raise HTTPException(409, "Agent already has this approval status.")
+        if old == "approved" and status not in {"suspended", "pending"}:
+            raise HTTPException(409, "Suspend an approved account; rejection is for applications.")
+        execute_update("""UPDATE delivery_agents SET approval_status=%s,is_active=%s,availability=FALSE,
+            reviewed_by=%s,reviewed_at=UTC_TIMESTAMP(),review_reason=%s WHERE agent_id=%s""",
+            (status, status not in {"suspended", "rejected"}, actor["id"], reason, agent_id))
+        audit(actor, "agent." + status, "delivery_agent", agent_id, {"from": old, "reason": reason})
+        notify("agent", agent_id, "Account " + status, reason)
+        if status != "approved":
+            delivery.notify_admins(agent["agency_id"], "Review active assignments", f"Agent #{agent_id} is {status}. Reassign any active deliveries.")
+        return get_agent_by_id(agent_id)
+
+
+def set_availability(actor, available):
+    delivery.require_approved(actor)
+    with transaction():
+        rows = execute_query("SELECT * FROM delivery_agents WHERE agent_id=%s FOR UPDATE", (actor["id"],))
+        delivery.require_approved({**rows[0], "kind": "agent"})
+        execute_update("UPDATE delivery_agents SET availability=%s WHERE agent_id=%s", (available, actor["id"]))
+        audit(actor, "agent.availability", "delivery_agent", actor["id"], {"available": available})
+    return {"availability": available}
+
+
+def list_agent_bookings(agent_id):
+    return execute_query("""SELECT d.assignment_id,d.booking_id,d.state,d.consumer_approval,d.approval_deadline,
+        d.reason,d.created_at AS assigned_at,d.delivered_at,b.agency_id,b.cylinders_requested,b.booking_date,
+        b.status,b.delivery_status,c.full_name AS consumer_name,COALESCE(ir.empty_returned,0) AS empty_returned,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN b.delivery_instructions ELSE NULL END AS delivery_instructions,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN c.phone ELSE NULL END AS consumer_phone,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN COALESCE(b.service_address,c.address) ELSE NULL END AS consumer_address,
+        a.agency_name,b.current_assignment_id
+        FROM delivery_assignments d JOIN bookings b ON b.booking_id=d.booking_id
+        JOIN consumers c ON c.consumer_id=b.consumer_id JOIN agencies a ON a.agency_id=b.agency_id
+        LEFT JOIN inventory_reservations ir ON ir.booking_id=b.booking_id
+        WHERE d.agent_id=%s ORDER BY d.assignment_id DESC LIMIT 500""", (agent_id,))
+
+
+def get_agent_booking_detail(booking_id, agent_id):
+    rows = execute_query("""SELECT d.assignment_id,d.booking_id,d.state,d.consumer_approval,d.approval_deadline,
+        d.reason,d.created_at AS assigned_at,d.delivered_at,b.agency_id,b.cylinders_requested,b.booking_date,
+        b.status,b.delivery_status,c.full_name AS consumer_name,COALESCE(ir.empty_returned,0) AS empty_returned,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN b.delivery_instructions ELSE NULL END AS delivery_instructions,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN c.phone ELSE NULL END AS consumer_phone,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN COALESCE(b.service_address,c.address) ELSE NULL END AS consumer_address,
+        a.agency_name,b.current_assignment_id
+        FROM delivery_assignments d JOIN bookings b ON b.booking_id=d.booking_id
+        JOIN consumers c ON c.consumer_id=b.consumer_id JOIN agencies a ON a.agency_id=b.agency_id
+        LEFT JOIN inventory_reservations ir ON ir.booking_id=b.booking_id
+        WHERE d.agent_id=%s AND d.booking_id=%s AND d.assignment_id=b.current_assignment_id
+        LIMIT 1""", (agent_id, booking_id))
     return rows[0] if rows else None
 
-def get_booking_detail_for_consumer(booking_id: int, consumer_id: int) -> dict | None:
-    rows = execute_query(
-        """SELECT b.*, c.full_name AS consumer_name, c.phone AS consumer_phone, c.address AS consumer_address, a.agency_name,
-                  da.full_name AS agent_name, da.phone AS agent_phone
-           FROM bookings b
-           JOIN consumers c ON b.consumer_id = c.consumer_id
-           JOIN agencies  a ON b.agency_id   = a.agency_id
-           LEFT JOIN delivery_agents da ON b.agent_id = da.agent_id
-           WHERE b.booking_id = %s AND b.consumer_id = %s""",
-        (booking_id, consumer_id)
-    )
-    return rows[0] if rows else None
 
-def assign_agent_to_booking(booking_id: int, agent_id: int | None):
-    # Check booking exists
-    rows = execute_query("SELECT booking_id FROM bookings WHERE booking_id = %s", (booking_id,))
-    if not rows:
-        raise ValueError(f"Booking {booking_id} not found.")
-    
-    if agent_id:
-        agent = get_agent_by_id(agent_id)
-        if not agent:
-            raise ValueError(f"Delivery agent {agent_id} not found.")
-        
-    execute_query("UPDATE bookings SET agent_id = %s WHERE booking_id = %s", (agent_id, booking_id), fetch=False)
-
-def update_delivery_status(booking_id: int, status: str):
-    # Update both status (main status) and delivery_status columns
-    # In LPG, if status is marked delivered or cancelled, we update appropriately.
-    # Standard states: pending, approved, allocated, cancelled
-    # Custom logistics states: out_for_delivery, delayed, customer_not_home, delivered
-    
-    main_status = "allocated"
-    delivered_clause = ""
-    
-    if status == "delivered":
-        main_status = "delivered"
-        delivered_clause = ", delivered_at = NOW()"
-    elif status == "cancelled":
-        main_status = "cancelled"
-
-    execute_query(
-        f"UPDATE bookings SET status = %s, delivery_status = %s {delivered_clause} WHERE booking_id = %s",
-        (main_status, status, booking_id),
-        fetch=False
-    )
-
-def update_delivery_instructions(booking_id: int, consumer_id: int, instructions: str):
-    execute_query(
-        "UPDATE bookings SET delivery_instructions = %s WHERE booking_id = %s AND consumer_id = %s",
-        (instructions, booking_id, consumer_id),
-        fetch=False
-    )
-
-# ── Chat ──
-def get_chat_history(booking_id: int) -> list:
-    return execute_query(
-        "SELECT * FROM delivery_chats WHERE booking_id = %s ORDER BY created_at ASC",
-        (booking_id,)
-    )
-
-def post_chat_message(booking_id: int, sender_type: str, sender_name: str, message: str) -> dict:
-    chat_id = execute_query(
-        "INSERT INTO delivery_chats (booking_id, sender_type, sender_name, message) VALUES (%s, %s, %s, %s)",
-        (booking_id, sender_type, sender_name, message),
-        fetch=False
-    )
-    rows = execute_query("SELECT * FROM delivery_chats WHERE chat_id = %s", (chat_id,))
-    return rows[0]
-
-def _extract_cluster(address: str) -> str:
-    # Attempt to extract neighborhood cluster keyword (e.g. Koramangala, Indiranagar, Kuvempunagar)
-    known_localities = [
-        "Indiranagar", "Jayanagar", "Koramangala", "Whitefield", "HSR Layout", 
-        "Malleshwaram", "Rajajinagar", "Banashankari", "Hebbal", "BTM Layout", 
-        "JP Nagar", "Marathahalli", "Bellandur", "Yelahanka", "Kengeri", 
-        "Yeshwanthpur", "Basavanagudi", "Ulsoor", "Richmond Town", "Frazer Town", 
-        "Sadashivanagar", "Kalyan Nagar", "Electronic City", "Vasanth Nagar", 
-        "Domlur", "CV Raman Nagar", "Kanakapura Road", "Bannerghatta Road", 
-        "Vijayanagar", "RT Nagar", "Peenya", "HAL Road", "Cox Town", 
-        "New BEL Road", "Mathikere", "Gokulam", "Kuvempunagar", "Vidyaranyapuram", 
-        "Saraswathipuram", "Jayalakshmipuram", "Chamundipuram", "Siddhartha Layout", 
-        "Yadavagiri", "Bannimantap", "Metagalli", "Devaraja Mohalla", "Nazarbad"
-    ]
-    address_lower = address.lower()
-    for loc in known_localities:
-        if loc.lower() in address_lower:
-            return f"{loc} Route Cluster"
-    
-    # Fallback: split by comma and take the second to last part
-    parts = [p.strip() for p in address.split(",") if p.strip()]
-    if len(parts) >= 2:
-        return f"{parts[-2]} Cluster"
-    return "General Route Cluster"
-
-def list_available_bookings(agency_id: int) -> list:
-    rows = execute_query(
-        """SELECT b.*, c.full_name AS consumer_name, c.phone AS consumer_phone, c.address AS consumer_address, a.agency_name
-           FROM bookings b
-           JOIN consumers c ON b.consumer_id = c.consumer_id
-           JOIN agencies  a ON b.agency_id   = a.agency_id
-           WHERE b.agency_id = %s AND b.agent_id IS NULL AND b.status = 'allocated'
-           ORDER BY b.created_at ASC""",
-        (agency_id,)
-    )
-    
-    # 2. Geographical Route Clustering: group allocated delivery jobs dynamically
-    bookings_list = [dict(r) for r in rows]
-    for b in bookings_list:
-        address = b.get("consumer_address", "")
-        b["route_cluster"] = _extract_cluster(address)
-    return bookings_list
-
-def claim_cluster_for_agent(agency_id: int, cluster_name: str, agent_id: int) -> dict:
-    available = list_available_bookings(agency_id)
-    target_booking_ids = [b["booking_id"] for b in available if b["route_cluster"] == cluster_name]
-    
-    if not target_booking_ids:
-        raise ValueError(f"No active bookings available in {cluster_name}.")
-        
-    for booking_id in target_booking_ids:
-        claim_booking_for_agent(booking_id, agent_id)
-        
-    return {"message": f"Successfully claimed {len(target_booking_ids)} bookings in {cluster_name}.", "claimed_ids": target_booking_ids}
-
-def claim_booking_for_agent(booking_id: int, agent_id: int):
-    # Check agent
-    agent = get_agent_by_id(agent_id)
-    if not agent:
-        raise ValueError("Agent not found.")
-        
-    # Check booking is unassigned and at the agent's agency
-    booking = execute_query(
-        "SELECT booking_id, agency_id, agent_id, status FROM bookings WHERE booking_id = %s",
-        (booking_id,)
-    )
-    if not booking:
-        raise ValueError("Booking not found.")
-        
-    b = booking[0]
-    if b["agent_id"] is not None:
-        raise ValueError("Booking is already assigned to another agent.")
-    if b["agency_id"] != agent["agency_id"]:
-        raise ValueError("Booking is from a different agency.")
-    if b["status"] != "allocated":
-        raise ValueError("Booking is not in allocated state for delivery.")
-        
-    # Update assignment
-    execute_query(
-        "UPDATE bookings SET agent_id = %s, delivery_status = 'allocated' WHERE booking_id = %s",
-        (agent_id, booking_id),
-        fetch=False
-    )
-
-def get_agent_earnings(agent_id: int) -> dict:
-    # Query delivered jobs counts & sum payouts from invoices
-    payout_data = execute_query(
-        """SELECT COUNT(*) AS total_delivered, COALESCE(SUM(i.delivery_fee), 0.0) AS total_earnings
-           FROM bookings b
-           JOIN invoices i ON b.booking_id = i.booking_id
-           WHERE b.agent_id = %s AND b.delivery_status = 'delivered'""",
-        (agent_id,)
-    )
-    
-    # List completed orders detail
-    completed_orders = execute_query(
-        """SELECT b.booking_id, b.delivered_at, i.delivery_fee AS payout, c.full_name AS consumer_name
-           FROM bookings b
-           JOIN invoices i ON b.booking_id = i.booking_id
-           JOIN consumers c ON b.consumer_id = c.consumer_id
-           WHERE b.agent_id = %s AND b.delivery_status = 'delivered'
-           ORDER BY b.delivered_at DESC""",
-        (agent_id,)
-    )
-    
-    res = payout_data[0] if payout_data else {"total_delivered": 0, "total_earnings": 0.0}
-    return {
-        "agent_id": agent_id,
-        "total_delivered": res["total_delivered"],
-        "total_earnings": float(res["total_earnings"]),
-        "history": completed_orders
-    }
+def list_available_bookings(agency_id):
+    return execute_query("""SELECT booking_id,agency_id,cylinders_requested,booking_date,status,delivery_status
+        FROM bookings WHERE agency_id=%s AND agent_id IS NULL AND status='allocated'
+        AND COALESCE(delivery_status,'pending') NOT IN ('delivered','disputed','failed') ORDER BY booking_date LIMIT 100""", (agency_id,))
 
 
-def get_delivery_agents_metrics(agency_id: int | None = None) -> list:
-    where_clause = ""
-    params = ()
-    if agency_id:
-        where_clause = "WHERE da.agency_id = %s"
-        params = (agency_id,)
+def get_chat_history(booking_id):
+    return execute_query("SELECT * FROM delivery_chats WHERE booking_id=%s ORDER BY chat_id LIMIT 500", (booking_id,))
 
-    booking_cols = execute_query("SHOW COLUMNS FROM bookings")
-    booking_col_names = {c["Field"] for c in booking_cols}
-    rating_expr = "AVG(b.delivery_agent_rating)" if "delivery_agent_rating" in booking_col_names else "0.0"
 
-    query = f"""
-        SELECT 
-            da.agent_id, 
-            da.full_name, 
-            da.phone, 
-            da.agency_id, 
-            da.is_active, 
-            da.created_at,
-            ag.agency_name,
-            COALESCE(SUM(CASE WHEN b.delivery_status = 'delivered' THEN 1 ELSE 0 END), 0) AS total_deliveries,
-            COALESCE({rating_expr}, 0.0) AS average_rating,
-            COALESCE(SUM(CASE WHEN b.delivery_status IN ('allocated', 'out_for_delivery') THEN 1 ELSE 0 END), 0) AS active_deliveries
-        FROM delivery_agents da
-        LEFT JOIN bookings b ON da.agent_id = b.agent_id
-        LEFT JOIN agencies ag ON da.agency_id = ag.agency_id
-        {where_clause}
-        GROUP BY da.agent_id, da.full_name, da.phone, da.agency_id, da.is_active, da.created_at, ag.agency_name
-    """
-    rows = execute_query(query, params)
+def chat_access(booking_id, actor):
+    from app.core.access import booking_access
+    rows = execute_query("SELECT booking_id,consumer_id,agency_id,agent_id FROM bookings WHERE booking_id=%s", (booking_id,))
+    booking = booking_access(actor, rows[0] if rows else None)
+    if actor["kind"] == "agent":
+        delivery.require_approved(actor)
+        scope(actor, booking["agency_id"])
+    elif actor["kind"] != "consumer":
+        raise HTTPException(403, "Delivery chat is private to the household and assigned agent.")
+    return booking
+
+
+def post_chat_message(booking_id, actor, message):
+    with delivery.locked_booking(booking_id, actor) as booking:
+        chat_access(booking_id, actor)
+        chat_id = execute_query("INSERT INTO delivery_chats (booking_id,sender_type,sender_name,message) VALUES (%s,%s,%s,%s)",
+                               (booking_id, actor["kind"], actor["full_name"], message), fetch=False)
+        if actor["kind"] == "consumer" and booking.get("agent_id"):
+            notify("agent", booking["agent_id"], "Delivery message", f"New message for booking #{booking_id}.", booking_id)
+        elif actor["kind"] == "agent":
+            notify("consumer", booking["consumer_id"], "Delivery message", f"New message for booking #{booking_id}.", booking_id)
+        return execute_query("SELECT * FROM delivery_chats WHERE chat_id=%s", (chat_id,))[0]
+
+
+def get_delivery_agents_metrics(agency_id=None):
+    where = " WHERE a.agency_id=%s" if agency_id is not None else ""
+    rows = execute_query(f"""SELECT a.agent_id,a.full_name,a.phone,a.agency_id,a.approval_status,a.availability,a.is_active,
+        a.created_at,a.reviewed_at,a.review_reason,g.agency_name,
+        COUNT(CASE WHEN d.state='delivered' THEN 1 END) AS total_deliveries,
+        COUNT(CASE WHEN d.state IN ('assigned','agent_accepted','consumer_approved','out_for_delivery') THEN 1 END) AS active_deliveries,
+        COALESCE(r.average_rating,0) AS average_rating,
+        COALESCE(r.rating_count,0) AS rating_count
+        FROM delivery_agents a JOIN agencies g ON g.agency_id=a.agency_id
+        LEFT JOIN delivery_assignments d ON d.agent_id=a.agent_id
+        LEFT JOIN (
+            SELECT agent_id, ROUND(AVG(delivery_agent_rating),1) AS average_rating, COUNT(delivery_agent_rating) AS rating_count
+            FROM bookings WHERE delivery_status='delivered' AND delivery_agent_rating IS NOT NULL GROUP BY agent_id
+        ) r ON r.agent_id=a.agent_id{where}
+        GROUP BY a.agent_id,a.full_name,a.phone,a.agency_id,a.approval_status,a.availability,a.is_active,
+                 a.created_at,a.reviewed_at,a.review_reason,g.agency_name,r.average_rating,r.rating_count
+        ORDER BY a.agent_id DESC""",
+        (agency_id,) if where else ())
     for row in rows:
-        row["average_rating"] = float(row["average_rating"])
-        row["total_deliveries"] = int(row["total_deliveries"])
-        row["active_deliveries"] = int(row["active_deliveries"])
-        if not row["is_active"]:
-            row["current_status"] = "inactive"
+        row["average_rating"] = float(row["average_rating"]) if row.get("average_rating") else 0.0
+        if not row["is_active"] or row["approval_status"] in {"suspended", "rejected"}:
+            row["current_status"] = "deactivated"
+        elif row["approval_status"] != "approved":
+            row["current_status"] = "pending"
         elif row["active_deliveries"] > 0:
             row["current_status"] = "active_delivery"
-        else:
+        elif row["availability"]:
             row["current_status"] = "idle"
+        else:
+            row["current_status"] = "unavailable"
     return rows

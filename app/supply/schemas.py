@@ -1,14 +1,14 @@
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional
 from datetime import date, datetime
 
 
 class SupplyCreate(BaseModel):
-    agency_id:          int
-    cylinders_received: int
+    agency_id:          int = Field(ge=1)
+    cylinders_received: int = Field(ge=1, le=1000000)
     supply_date:        date
-    supplier_name:      Optional[str] = None
-    notes:              Optional[str] = None
+    supplier_name:      Optional[str] = Field(None, max_length=255)
+    notes:              Optional[str] = Field(None, max_length=2000)
 
     @field_validator("cylinders_received")
     @classmethod
@@ -38,3 +38,16 @@ class SupplyListResponse(BaseModel):
     page:      int
     page_size: int
     results:   list[SupplyResponse]
+
+
+class TransferInput(BaseModel):
+    source_agency_id: int = Field(ge=1)
+    target_agency_id: int = Field(ge=1)
+    quantity: int = Field(ge=1, le=1000000)
+    notes: str = Field(min_length=5, max_length=1000)
+
+
+class AdjustmentInput(BaseModel):
+    agency_id: int = Field(ge=1)
+    delta: int = Field(ge=-1000000, le=1000000)
+    notes: str = Field(min_length=5, max_length=1000)

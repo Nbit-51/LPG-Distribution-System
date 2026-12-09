@@ -1,26 +1,51 @@
-from mysql.connector import pooling, errors
+from mysql.connector import pooling
 import logging
 import time
 import contextvars
+import threading
 from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
 _pool = None
+_pool_lock = threading.Lock()
 # ContextVar to hold a connection for request-scoped connection reuse / transactions
 _conn_var = contextvars.ContextVar("db_connection", default=None)
 
-# Simple in-memory cache for static configurations
+# Thread-safe bounded cache for static configurations + idle-ping tracking
+_static_cache_lock = threading.Lock()
 _static_cache = {}
 _static_cache_expiry = {}
+MAX_STATIC_CACHE = 128
+
+_conn_last_used = {}
+PING_INTERVAL_SECONDS = 30.0
+
+
+def invalidate_static_cache():
+    with _static_cache_lock:
+        _static_cache.clear()
+        _static_cache_expiry.clear()
+
+
+def _conn_identity(conn):
+    raw_dict = getattr(conn, "__dict__", None)
+    if isinstance(raw_dict, dict) and "_cnx" in raw_dict:
+        return id(raw_dict["_cnx"])
+    return id(conn)
 
 def _get_pool():
+    with _pool_lock:
+        return _initialize_pool()
+
+
+def _initialize_pool():
     global _pool
     if _pool is None:
         from app.config import settings
         pool_kwargs = dict(
             pool_name="lpg_pool",
-            pool_size=20, # Increased pool_size from 3 to 20 for higher throughput
+            pool_size=settings.db_pool_size,
             host=settings.db_host,
             port=settings.db_port,
             database=settings.db_name,
@@ -38,16 +63,24 @@ def _get_pool():
     return _pool
 
 def get_connection():
-    """Get a pooled connection with automatic retry on stale connections."""
-    try:
-        conn = _get_pool().get_connection()
-        conn.ping(reconnect=True, attempts=2, delay=1)
+    """Reconnect stale sessions without replacing an exhausted, bounded pool."""
+    conn = _get_pool().get_connection()
+    ident = _conn_identity(conn)
+    now = time.monotonic()
+    with _pool_lock:
+        last_used = _conn_last_used.get(ident, 0.0)
+    if now - last_used <= PING_INTERVAL_SECONDS:
         return conn
-    except (errors.PoolError, errors.InterfaceError):
-        # Pool exhausted or stale — reset and retry
-        global _pool
-        _pool = None
-        return _get_pool().get_connection()
+    try:
+        conn.ping(reconnect=True, attempts=2, delay=1)
+        with _pool_lock:
+            _conn_last_used[ident] = time.monotonic()
+        return conn
+    except Exception:
+        with _pool_lock:
+            _conn_last_used.pop(ident, None)
+        conn.close()
+        raise
 
 @contextmanager
 def db_session(autocommit=True):
@@ -68,7 +101,11 @@ def db_session(autocommit=True):
         yield conn
         if autocommit:
             conn.commit()
+        with _pool_lock:
+            _conn_last_used[_conn_identity(conn)] = time.monotonic()
     except Exception:
+        with _pool_lock:
+            _conn_last_used.pop(_conn_identity(conn), None)
         conn.rollback()
         raise
     finally:
@@ -81,7 +118,7 @@ def db_session(autocommit=True):
 def execute_query(query, params=(), fetch=True):
     # Intercept static configuration queries to bypass DB call and reduce latency
     clean_query = " ".join(query.lower().split())
-    is_cacheable = fetch and any(
+    is_cacheable = fetch and clean_query.startswith("select") and "for update" not in clean_query and _conn_var.get() is None and any(
         table in clean_query 
         for table in ["booking_restrictions", "priority_policies"]
     )
@@ -89,8 +126,9 @@ def execute_query(query, params=(), fetch=True):
     if is_cacheable:
         cache_key = (query, tuple(params))
         now = time.time()
-        if cache_key in _static_cache and now < _static_cache_expiry.get(cache_key, 0):
-            return _static_cache[cache_key]
+        with _static_cache_lock:
+            if cache_key in _static_cache and now < _static_cache_expiry.get(cache_key, 0):
+                return _static_cache[cache_key]
 
     # Check if inside an active session/transaction
     active_conn = _conn_var.get()
@@ -101,8 +139,12 @@ def execute_query(query, params=(), fetch=True):
             if fetch:
                 res = cursor.fetchall()
                 if is_cacheable:
-                    _static_cache[cache_key] = res
-                    _static_cache_expiry[cache_key] = time.time() + 30.0 # Cache for 30 seconds
+                    with _static_cache_lock:
+                        if len(_static_cache) >= MAX_STATIC_CACHE:
+                            _static_cache.clear()
+                            _static_cache_expiry.clear()
+                        _static_cache[cache_key] = res
+                        _static_cache_expiry[cache_key] = time.time() + 30.0
                 return res
             else:
                 return cursor.lastrowid
@@ -111,25 +153,55 @@ def execute_query(query, params=(), fetch=True):
     
     # Otherwise, open a short-lived connection
     conn = get_connection()
+    cursor = None
     try:
         cursor = conn.cursor(dictionary=True)
         cursor.execute(query, params)
         if fetch:
             res = cursor.fetchall()
             conn.commit()
+            with _pool_lock:
+                _conn_last_used[_conn_identity(conn)] = time.monotonic()
             if is_cacheable:
-                _static_cache[cache_key] = res
-                _static_cache_expiry[cache_key] = time.time() + 30.0
+                with _static_cache_lock:
+                    if len(_static_cache) >= MAX_STATIC_CACHE:
+                        _static_cache.clear()
+                        _static_cache_expiry.clear()
+                    _static_cache[cache_key] = res
+                    _static_cache_expiry[cache_key] = time.time() + 30.0
             return res
         else:
             conn.commit()
+            with _pool_lock:
+                _conn_last_used[_conn_identity(conn)] = time.monotonic()
             return cursor.lastrowid
     except Exception:
+        with _pool_lock:
+            _conn_last_used.pop(_conn_identity(conn), None)
         conn.rollback()
         raise
     finally:
-        cursor.close()
+        if cursor is not None:
+            cursor.close()
         conn.close()
+
+
+@contextmanager
+def transaction():
+    """Keep locks and every write in a business operation on one connection."""
+    with db_session(autocommit=True) as conn:
+        yield conn
+
+
+def execute_update(query, params=()):
+    """Return affected rows for guarded state transitions and conditional updates."""
+    with transaction() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(query, params)
+            return cursor.rowcount
+        finally:
+            cursor.close()
 
 def call_procedure(proc_name, args=()):
     active_conn = _conn_var.get()
