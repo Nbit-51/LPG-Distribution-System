@@ -25,12 +25,17 @@ class Page(HTMLParser):
         self.scripts = []
         self.ids = set()
         self.fragments = []
+        self.inline_events = []
         self._script = None
         self.feed(text)
         self.close()
 
     def handle_starttag(self, tag, attrs):
+        attr_list = attrs
         attrs = dict(attrs)
+        for key, _ in attr_list:
+            if key.lower().startswith("on"):
+                self.inline_events.append((tag, key, self.getpos()[0]))
         if attrs.get("id"):
             self.ids.add(attrs["id"])
         if tag == "a" and attrs.get("href", "").startswith("#"):
@@ -80,6 +85,16 @@ class StaticAssetTests(unittest.TestCase):
                 self.assertIn(STATIC / filename, self.pages)
         for filename in ("consumer_portal_backup.html", "landing.html.bak", "allocation_lab.html"):
             self.assertFalse((STATIC / filename).exists(), f"Archived duplicate is still publicly served: {filename}")
+
+    def test_no_inline_executable_scripts_or_event_handlers_in_html(self):
+        for path, parsed in self.pages.items():
+            with self.subTest(page=path.name):
+                self.assertEqual(parsed.inline_events, [], f"Inline on* handlers found in {path.name}")
+                executable_inline = [
+                    s for s in parsed.scripts
+                    if not s["src"] and s["type"] in ("", "text/javascript", "application/javascript", "module")
+                ]
+                self.assertEqual(executable_inline, [], f"Inline executable <script> found in {path.name}")
 
     def test_landing_page_fragment_links_have_targets(self):
         page = self.pages[STATIC / "index.html"]

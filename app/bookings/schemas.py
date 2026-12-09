@@ -30,6 +30,7 @@ class BookingCreate(BaseModel):
     address_id: Optional[int] = Field(None, gt=0)
     delivery_preference: Optional[str] = Field(None, max_length=500)
     idempotency_key: Optional[str] = Field(None, min_length=8, max_length=100)
+    allow_waitlist: bool = False
 
 
 class BookingCancel(BaseModel):

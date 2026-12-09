@@ -114,6 +114,8 @@
 .consumer-root .cp-timeline li:before{content:"";position:absolute;left:-5px;top:5px;width:8px;height:8px;border-radius:50%;background:var(--cp-green)}
 .consumer-root .cp-timeline time{display:block;color:var(--cp-muted);font-size:11px;margin-top:4px}
 .consumer-root .cp-otp{font-family:Consolas,monospace;font-size:30px;font-weight:700;padding:12px 0;color:var(--cp-green);user-select:all;overflow-wrap:anywhere}
+.consumer-root .cp-qr-wrap{margin-top:12px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.consumer-root .cp-qr-img{width:136px;height:136px;border:1px solid var(--cp-border);border-radius:6px;background:#fff;padding:4px}
 .consumer-root .cp-payment-amount{font-size:30px;display:block;margin:15px 0}
 .consumer-root .cp-toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);padding:13px 19px;color:#fff;background:#243e30;box-shadow:0 5px 20px #0002;border-radius:6px;max-width:min(520px,calc(100% - 32px));font-size:13px;z-index:1000;overflow-wrap:anywhere}
 .consumer-root .cp-skeleton{color:transparent!important;background:#e1e7e1;border-radius:4px;min-width:95px;animation:cp-pulse 1.5s ease-in-out infinite}

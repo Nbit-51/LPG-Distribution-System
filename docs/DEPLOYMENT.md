@@ -25,7 +25,7 @@ Repository changes and local checks do not establish that this instance is updat
 
 ```text
 Build: pip install -r requirements.txt
-Start: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+Start: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips=*
 Health path: /health
 ```
 
@@ -48,6 +48,8 @@ Set host-managed secrets instead of deploying a local `.env`:
 - `PUBLIC_BASE_URL` to the public HTTPS origin; `CORS_ORIGINS` to an exact JSON
   allowlist only if a different frontend origin is needed. Same-origin needs no
   permissive wildcard. Terminate HTTPS at the trusted ingress.
+- `TRUST_PROXY_HEADERS` (`true` on Render behind TLS ingress; `false` by default) and
+  `TRUSTED_PROXY_HOSTS` (`*` in `render.yaml` behind Render ingress, or exact proxy IPs).
 - `PAYMENT_MODE=sandbox` by default. Only `razorpay_test` and `rzp_test_` keys are
   supported; there is no live-payments deployment configuration.
 - Optional SMTP/test-provider credentials as described in [Payments](PAYMENTS.md)
@@ -68,11 +70,11 @@ that configuration alone verifies the connection's security.
   Neither replaces `python -m app.migrations --check` or provider verification.
 - Refresh `/login`, `/reset-password`, `/dashboard`, `/consumer-portal`, `/delivery-portal` and
   `/simulator-page`; confirm local assets and role-appropriate API actions load.
-- Confirm rebuilt asset URLs retain `?v=20261016-rebuild`. Unauthenticated
+- Confirm rebuilt asset URLs retain `?v=20261209-v2` and pages pass under strict
+  `script-src 'self'` CSP with no inline executable scripts. Unauthenticated
   HTML/JavaScript/CSS responses should retain `Cache-Control: no-cache` so caches
   revalidate; authenticated responses should retain `no-store`. Do not override
-  these with an immutable CDN cache rule. The final non-serve integration rerun
-  includes new current-login activation and document request-length assertions.
+  these with an immutable CDN cache rule.
 - Ensure unapproved agents cannot fetch assignments; test consumer approval and
   expiring proof verification using non-customer records in a staging database.
 - Confirm same-agency access, cross-agency denial, private invoice access and
@@ -97,8 +99,11 @@ review; the workflow is not compliance-ready simply because local checks pass. E
 identity verification, live location sharing and agent payouts are not implemented.
 Photo submission is not automatic KYC or agent approval. Most notifications are in-app;
 an SMTP adapter exists for password resets, not a complete alert transport.
-Legacy templates use inline scripts/CDNs and browser-stored bearer tokens.
-Login throttling is process-local; add shared ingress limits for a scaled service.
+External HTML templates all externalize JavaScript to `/static/js/*.js` under strict
+`script-src 'self'` CSP, while still relying on browser-stored bearer tokens and
+CDN stylesheets/Three.js scripts.
+Login throttling and SSE `EventBroker` state are process-local; add shared ingress limits
+and a shared message bus if running multiple horizontal workers.
 Monitor DB capacity and multiply `DB_POOL_SIZE` by worker/instance count.
 
 On a bad release, pause writes and follow the backup/restore procedure in

@@ -10,6 +10,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import HTTPException
 from mysql.connector import errors as mysql_errors
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from app.config import settings
 
 STATIC_DIR = str(Path(__file__).resolve().parent.parent / "static")
@@ -35,6 +36,9 @@ except ImportError as e:
     HAS_QR = False
 
 app = FastAPI(title="LPG Distribution System")
+if settings.trust_proxy_headers:
+    hosts = [h.strip() for h in settings.trusted_proxy_hosts.split(",") if h.strip()] or ["127.0.0.1"]
+    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=hosts if "*" not in hosts else "*")
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["GET","POST","PUT","PATCH","DELETE"], allow_headers=["Authorization","Content-Type","Idempotency-Key"])
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -88,7 +92,7 @@ async def security_and_db_session_middleware(request: Request, call_next):
         response.headers["Cache-Control"]="no-cache"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
-        "script-src 'self' 'unsafe-inline' https://unpkg.com https://cdn.jsdelivr.net https://checkout.razorpay.com; "
+        "script-src 'self' https://unpkg.com https://cdn.jsdelivr.net https://checkout.razorpay.com; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com https://cdn.jsdelivr.net; "
         "font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net; "
         "img-src 'self' data: blob: https://unpkg.com https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://*.razorpay.com; "

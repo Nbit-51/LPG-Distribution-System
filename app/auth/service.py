@@ -4,6 +4,7 @@ import bcrypt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 import re
+import threading
 import time
 from collections import defaultdict
 
@@ -13,6 +14,11 @@ from app.config import settings
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 ALGORITHM     = "HS256"
 TOKEN_EXPIRE_H = 12
+ADMIN_AUTH_FIELDS = "admin_id,username,full_name,email,role,agency_id,is_active,password_changed_at"
+CONSUMER_AUTH_FIELDS = (
+    "consumer_id,full_name,email,phone,address,consumer_type,cylinder_quota,agency_id,"
+    "is_active,kyc_status,kyc_doc_type,kyc_doc_num,kyc_submitted_at,registered_at,password_changed_at"
+)
 
 def hash_password(password):
     encoded=password.encode("utf-8")
@@ -42,49 +48,80 @@ def validate_password_strength(password: str) -> None:
     if not re.search(r"[!@#$%^&*(),.?\":{}|<>]", password):
         raise ValueError("Password must contain at least one special character.")
 
-# Cybersecurity: Brute-Force lockout tracking
+# Cybersecurity: Brute-Force lockout tracking (thread-safe, bounded)
+_LOCKOUT_GUARD = threading.Lock()
 FAILED_LOGINS = defaultdict(list)
 IP_FAILED_LOGINS = defaultdict(list)
 LOCKOUT_DURATION = 300  # 5 minutes
 MAX_FAILED_ATTEMPTS = 5
+MAX_LOCKOUT_BUCKETS = 2048
+
+
+def client_ip(request) -> str | None:
+    if not request or not request.client:
+        return None
+    return request.client.host
+
+
+def _prune_buckets(now: float) -> None:
+    for store in (FAILED_LOGINS, IP_FAILED_LOGINS):
+        if len(store) <= MAX_LOCKOUT_BUCKETS:
+            continue
+        stale = [key for key, times in store.items() if not any(now - t < LOCKOUT_DURATION for t in times)]
+        for key in stale:
+            del store[key]
+        if len(store) > MAX_LOCKOUT_BUCKETS:
+            # Drop oldest tracked keys first if under active spray load
+            for key in list(store.keys())[: len(store) - MAX_LOCKOUT_BUCKETS]:
+                del store[key]
+
 
 def check_brute_force_lockout(username_or_phone: str, ip: str = None):
     now = time.time()
+    with _LOCKOUT_GUARD:
+        if username_or_phone:
+            attempts = [t for t in FAILED_LOGINS.get(username_or_phone, ()) if now - t < LOCKOUT_DURATION]
+            if attempts:
+                FAILED_LOGINS[username_or_phone] = attempts
+            else:
+                FAILED_LOGINS.pop(username_or_phone, None)
+            if len(attempts) >= MAX_FAILED_ATTEMPTS:
+                remaining = max(1, int(LOCKOUT_DURATION - (now - attempts[0])))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Too many failed login attempts. Account temporarily locked. Please try again in {remaining} seconds."
+                )
 
-    if username_or_phone:
-        attempts = FAILED_LOGINS[username_or_phone]
-        recent_attempts = [t for t in attempts if now - t < LOCKOUT_DURATION]
-        FAILED_LOGINS[username_or_phone] = recent_attempts
-        if len(recent_attempts) >= MAX_FAILED_ATTEMPTS:
-            remaining = int(LOCKOUT_DURATION - (now - recent_attempts[0]))
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Too many failed login attempts. Account temporarily locked. Please try again in {remaining} seconds."
-            )
+        if ip:
+            ip_attempts = [t for t in IP_FAILED_LOGINS.get(ip, ()) if now - t < LOCKOUT_DURATION]
+            if ip_attempts:
+                IP_FAILED_LOGINS[ip] = ip_attempts
+            else:
+                IP_FAILED_LOGINS.pop(ip, None)
+            if len(ip_attempts) >= MAX_FAILED_ATTEMPTS:
+                remaining = max(1, int(LOCKOUT_DURATION - (now - ip_attempts[0])))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Too many failed login attempts from this IP. Locked out for {remaining} seconds."
+                )
 
-    if ip:
-        ip_attempts = IP_FAILED_LOGINS[ip]
-        recent_ip_attempts = [t for t in ip_attempts if now - t < LOCKOUT_DURATION]
-        IP_FAILED_LOGINS[ip] = recent_ip_attempts
-        if len(recent_ip_attempts) >= MAX_FAILED_ATTEMPTS:
-            remaining = int(LOCKOUT_DURATION - (now - recent_ip_attempts[0]))
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Too many failed login attempts from this IP. Locked out for {remaining} seconds."
-            )
 
 def log_failed_login(username_or_phone: str, ip: str = None):
     now = time.time()
-    if username_or_phone:
-        FAILED_LOGINS[username_or_phone].append(now)
-    if ip:
-        IP_FAILED_LOGINS[ip].append(now)
+    with _LOCKOUT_GUARD:
+        _prune_buckets(now)
+        if username_or_phone:
+            FAILED_LOGINS[username_or_phone].append(now)
+        if ip:
+            IP_FAILED_LOGINS[ip].append(now)
+
 
 def clear_failed_logins(username_or_phone: str, ip: str = None):
-    if username_or_phone in FAILED_LOGINS:
-        del FAILED_LOGINS[username_or_phone]
-    if ip in IP_FAILED_LOGINS:
-        del IP_FAILED_LOGINS[ip]
+    with _LOCKOUT_GUARD:
+        if username_or_phone in FAILED_LOGINS:
+            del FAILED_LOGINS[username_or_phone]
+        if ip in IP_FAILED_LOGINS:
+            del IP_FAILED_LOGINS[ip]
 
 def create_access_token(data: dict) -> str:
     payload = data.copy()
@@ -98,7 +135,7 @@ def get_admin_by_username(username):
     return rows[0] if rows else None
 
 def get_admin_by_id(admin_id):
-    rows = execute_query("SELECT * FROM admins WHERE admin_id=%s AND is_active=TRUE", (admin_id,))
+    rows = execute_query(f"SELECT {ADMIN_AUTH_FIELDS} FROM admins WHERE admin_id=%s AND is_active=TRUE", (admin_id,))
     return rows[0] if rows else None
 
 def authenticate_admin(username, password, ip: str = None):
@@ -157,7 +194,7 @@ def get_consumer_by_phone_or_email_auth(phone_or_email):
     return rows[0] if rows else None
 
 def get_consumer_by_id_auth(consumer_id):
-    rows = execute_query("SELECT * FROM consumers WHERE consumer_id=%s AND is_active=TRUE", (consumer_id,))
+    rows = execute_query(f"SELECT {CONSUMER_AUTH_FIELDS} FROM consumers WHERE consumer_id=%s AND is_active=TRUE", (consumer_id,))
     return rows[0] if rows else None
 
 def register_consumer_account(full_name, phone, address, password, consumer_type, agency_id, email=None):

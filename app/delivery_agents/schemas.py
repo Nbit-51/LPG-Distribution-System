@@ -71,6 +71,11 @@ class VerificationComplete(InputModel):
     method: Literal["otp", "qr"] = "otp"
     code: str = Field(min_length=6, max_length=250)
     assignment_id: int = Field(gt=0)
+    empty_returned: int = Field(default=0, ge=0, le=10)
+
+
+class EmptyReturnCreate(InputModel):
+    quantity: int = Field(ge=1, le=10)
 
 
 class ChatMessageCreate(InputModel):

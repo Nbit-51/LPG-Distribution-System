@@ -3,11 +3,15 @@ services:
     name: lpg-distribution-system
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips=*
     healthCheckPath: /health
     envVars:
       - key: ENVIRONMENT
         value: production
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: TRUSTED_PROXY_HOSTS
+        value: "*"
       - key: SECRET_KEY
         generateValue: true
       - key: PAYMENT_MODE

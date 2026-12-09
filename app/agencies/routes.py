@@ -14,8 +14,9 @@ def list_agencies(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, l
 
 @router.get("/manage", response_model=AgencyListResponse)
 def manage(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), region: str | None = None,
-           is_active: bool | None = None, agency_id: int | None = None, user=Depends(admin)):
-    return service.list_agencies(page, page_size, region, is_active, scope(user, agency_id))
+           is_active: bool | None = None, agency_id: int | None = None,
+           search: str | None = Query(None, max_length=100), user=Depends(admin)):
+    return service.list_agencies(page, page_size, region, is_active, scope(user, agency_id), search=search)
 
 
 @router.post("/", response_model=AgencyResponse, status_code=201)

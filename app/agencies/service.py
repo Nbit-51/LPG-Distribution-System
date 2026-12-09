@@ -18,7 +18,7 @@ def get_agency_by_id(agency_id):
     return rows[0] if rows else None
 
 
-def list_agencies(page=1, page_size=20, region=None, is_active=None, agency_id=None, public=False):
+def list_agencies(page=1, page_size=20, region=None, is_active=None, agency_id=None, public=False, search=None):
     conditions, params = [], []
     if region:
         conditions.append("region=%s")
@@ -29,6 +29,10 @@ def list_agencies(page=1, page_size=20, region=None, is_active=None, agency_id=N
     if agency_id is not None:
         conditions.append("agency_id=%s")
         params.append(agency_id)
+    if search and search.strip():
+        term = "%" + search.strip() + "%"
+        conditions.append("(agency_name LIKE %s OR address LIKE %s OR COALESCE(coverage_areas,'') LIKE %s OR COALESCE(region,'') LIKE %s)")
+        params.extend((term, term, term, term))
     where = "WHERE " + " AND ".join(conditions) if conditions else ""
     total = execute_query(f"SELECT COUNT(*) t FROM agencies {where}", tuple(params))[0]["t"]
     columns = "agency_id,agency_name,address,region,contact_number,latitude,longitude,is_active,coverage_areas" if public else "*"

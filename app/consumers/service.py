@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from app.database import execute_query, execute_update, transaction
 from app.core.events import audit
 from app.payments.service import get_wallet
@@ -171,10 +171,47 @@ def get_cylinder_status(consumer_id):
     record = _get_consumer(consumer_id)
     if not record:
         return None
-    rows = execute_query("SELECT delivered_at FROM bookings WHERE consumer_id=%s AND delivery_status='delivered' ORDER BY delivered_at DESC LIMIT 1", (consumer_id,))
+    rows = execute_query(
+        """SELECT delivered_at, cylinders_requested
+           FROM bookings
+           WHERE consumer_id=%s AND delivery_status='delivered' AND delivered_at IS NOT NULL
+           ORDER BY delivered_at DESC LIMIT 6""",
+        (consumer_id,),
+    )
+    prefs = get_preferences(consumer_id)
     last = rows[0]["delivered_at"] if rows else None
-    return {"last_delivery_date": last, "gas_percentage": None, "days_remaining": None,
-            "estimate_only": True, "auto_refill_enabled": False, "consumer_type": record["consumer_type"]}
+    avg_cycle = None
+    days_remaining = None
+    gas_pct = None
+    note = "Statistical estimate requires at least two completed deliveries; no cylinder sensor is attached."
+    if len(rows) >= 2:
+        timestamps = []
+        for item in rows:
+            dt = item["delivered_at"]
+            if isinstance(dt, str):
+                dt = datetime.fromisoformat(dt.rstrip("Z"))
+            timestamps.append(dt.replace(tzinfo=None))
+        intervals = [
+            max(1.0, (timestamps[i] - timestamps[i + 1]).total_seconds() / 86400.0)
+            for i in range(len(timestamps) - 1)
+        ]
+        avg_cycle = round(sum(intervals) / len(intervals), 1)
+        elapsed = max(0.0, (datetime.now(timezone.utc).replace(tzinfo=None) - timestamps[0]).total_seconds() / 86400.0)
+        days_remaining = max(0, round(avg_cycle - elapsed))
+        gas_pct = max(0, min(100, round(100.0 * max(0.0, avg_cycle - elapsed) / avg_cycle)))
+        note = f"Statistical cadence estimate from {len(rows)} completed deliveries (avg {avg_cycle} days). Not live telemetry."
+    return {
+        "last_delivery_date": last,
+        "gas_percentage": gas_pct,
+        "days_remaining": days_remaining,
+        "avg_cycle_days": avg_cycle,
+        "sample_deliveries": len(rows),
+        "estimate_only": True,
+        "auto_refill_enabled": False,
+        "refill_reminders": prefs["refill_reminders"],
+        "consumer_type": record["consumer_type"],
+        "note": note,
+    }
 
 
 def toggle_auto_refill(consumer_id, enabled, agency_id):

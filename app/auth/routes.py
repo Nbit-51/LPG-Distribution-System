@@ -19,7 +19,7 @@ class ConsumerLogin(BaseModel):
 
 @router.post("/login")
 def admin_login(request: Request, form: OAuth2PasswordRequestForm = Depends()):
-    ip = request.client.host if request.client else None
+    ip = service.client_ip(request)
     admin = service.authenticate_admin(form.username, form.password, ip)
     token = service.create_access_token({"sub": str(admin["admin_id"])})
     return {"access_token": token, "token_type": "bearer",
@@ -59,7 +59,7 @@ def consumer_register(body: ConsumerRegister):
 @router.post("/consumer/login")
 def consumer_login(request: Request, body: ConsumerLogin):
     # Note: body.phone can be phone number or email address
-    ip = request.client.host if request.client else None
+    ip = service.client_ip(request)
     consumer = service.authenticate_consumer(body.phone, body.password, ip)
     token = service.create_consumer_token(consumer["consumer_id"])
     return {"access_token": token, "token_type": "bearer",
@@ -79,7 +79,7 @@ class AgentLoginBody(BaseModel):
 @router.post("/agent/login")
 def agent_login(request: Request, body: AgentLoginBody):
     from app.delivery_agents import service as agent_svc
-    ip = request.client.host if request.client else None
+    ip = service.client_ip(request)
     agent = agent_svc.authenticate_agent(body.phone, body.password, ip)
     token = service.create_agent_token(agent["agent_id"])
     return {"access_token": token, "token_type": "bearer",

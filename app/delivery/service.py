@@ -125,10 +125,10 @@ def ensure_allocated(booking):
         raise HTTPException(409, "Only allocated, undelivered bookings can proceed to delivery.")
 
 
-def inventory_movement(booking, movement_type, actor):
+def inventory_movement(booking, movement_type, actor, quantity=None):
     from app.supply.service import record_booking_movement
     try:
-        return record_booking_movement(booking, movement_type, actor)
+        return record_booking_movement(booking, movement_type, actor, quantity=quantity)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
 
@@ -296,14 +296,18 @@ def verification_error(record, assignment_id, code, method):
     return None
 
 
-def complete(booking_id, actor, code, method="otp", assignment_id=None):
+def complete(booking_id, actor, code, method="otp", assignment_id=None, empty_returned=0):
     require_approved(actor)
     if method not in {"otp", "qr"}:
         raise HTTPException(422, "Use OTP or QR verification.")
+    if empty_returned < 0:
+        raise HTTPException(422, "Empty return count cannot be negative.")
     error = None
     result = None
     with locked_booking(booking_id, actor) as booking:
         ensure_allocated(booking)
+        if empty_returned > booking["cylinders_requested"]:
+            raise HTTPException(422, "Empty returned cylinders cannot exceed delivered cylinders.")
         assignment = current_assignment(booking)
         approved_assigned_agent(assignment)
         if assignment_id is not None and assignment["assignment_id"] != assignment_id:
@@ -320,14 +324,24 @@ def complete(booking_id, actor, code, method="otp", assignment_id=None):
             audit(actor, "delivery.verification_failed", "delivery_assignment", assignment["assignment_id"], {"method": method})
         else:
             inventory_movement(booking, "delivered", actor)
+            if empty_returned:
+                inventory_movement(booking, "empty_returned", actor, quantity=empty_returned)
             execute_update("UPDATE delivery_verifications SET used_at=UTC_TIMESTAMP() WHERE verification_id=%s", (record["verification_id"],))
             execute_update("UPDATE bookings SET delivered_at=UTC_TIMESTAMP() WHERE booking_id=%s", (booking_id,))
             execute_update("UPDATE delivery_assignments SET delivered_at=UTC_TIMESTAMP() WHERE assignment_id=%s", (assignment["assignment_id"],))
-            result = change_state(actor, booking, assignment, "delivered", f"Verified by {method}.")
+            result = change_state(actor, booking, assignment, "delivered", f"Verified by {method}." + (f" {empty_returned} empty returned." if empty_returned else ""))
     # A failed attempt must commit before raising, otherwise transaction rollback resets the counter.
     if error:
         raise HTTPException(422, error)
-    return result
+    return {**result, "empty_returned": empty_returned}
+
+
+def record_empty_return(booking_id, quantity, actor):
+    with locked_booking(booking_id, actor) as booking:
+        if booking.get("delivery_status") != "delivered":
+            raise HTTPException(409, "Empty cylinder returns can only be recorded for delivered bookings.")
+        movement = inventory_movement(booking, "empty_returned", actor, quantity=quantity)
+        return {"booking_id": booking_id, "quantity": quantity, **movement}
 
 
 def complete_qr(token, actor):

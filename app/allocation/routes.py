@@ -91,3 +91,9 @@ def all_shortages(agency_id: int | None = None, user=Depends(admin)):
 @router.get("/report/demand-supply")
 def demand_supply_report(agency_id: int | None = None, user=Depends(admin)):
     return service.get_demand_supply_report(scope(user, agency_id))
+
+
+@router.get("/live-snapshot/{agency_id}")
+def live_snapshot(agency_id: int, user=Depends(admin)):
+    scope(user, agency_id)
+    return service.live_snapshot(agency_id)

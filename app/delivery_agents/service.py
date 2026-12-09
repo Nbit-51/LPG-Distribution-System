@@ -28,6 +28,12 @@ def authenticate_agent(phone, password, ip=None):
         log_failed_login(phone, ip)
         raise HTTPException(401, "Incorrect phone number or password.")
     clear_failed_logins(phone, ip)
+    status_val = agent.get("approval_status") or "pending"
+    if not agent.get("is_active") or status_val in {"suspended", "rejected"}:
+        detail = f"Your delivery account is {status_val}."
+        if agent.get("review_reason"):
+            detail += f" {agent['review_reason']}"
+        raise HTTPException(403, detail)
     return {key: value for key, value in agent.items() if key != "password_hash"}
 
 
@@ -100,18 +106,30 @@ def set_availability(actor, available):
 def list_agent_bookings(agent_id):
     return execute_query("""SELECT d.assignment_id,d.booking_id,d.state,d.consumer_approval,d.approval_deadline,
         d.reason,d.created_at AS assigned_at,d.delivered_at,b.agency_id,b.cylinders_requested,b.booking_date,
-        b.status,b.delivery_status,c.full_name AS consumer_name,
+        b.status,b.delivery_status,c.full_name AS consumer_name,COALESCE(ir.empty_returned,0) AS empty_returned,
         CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN b.delivery_instructions ELSE NULL END AS delivery_instructions,
         CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN c.phone ELSE NULL END AS consumer_phone,
         CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN COALESCE(b.service_address,c.address) ELSE NULL END AS consumer_address,
         a.agency_name,b.current_assignment_id
         FROM delivery_assignments d JOIN bookings b ON b.booking_id=d.booking_id
         JOIN consumers c ON c.consumer_id=b.consumer_id JOIN agencies a ON a.agency_id=b.agency_id
+        LEFT JOIN inventory_reservations ir ON ir.booking_id=b.booking_id
         WHERE d.agent_id=%s ORDER BY d.assignment_id DESC LIMIT 500""", (agent_id,))
 
 
 def get_agent_booking_detail(booking_id, agent_id):
-    rows = [row for row in list_agent_bookings(agent_id) if row["booking_id"] == booking_id and row["assignment_id"] == row["current_assignment_id"]]
+    rows = execute_query("""SELECT d.assignment_id,d.booking_id,d.state,d.consumer_approval,d.approval_deadline,
+        d.reason,d.created_at AS assigned_at,d.delivered_at,b.agency_id,b.cylinders_requested,b.booking_date,
+        b.status,b.delivery_status,c.full_name AS consumer_name,COALESCE(ir.empty_returned,0) AS empty_returned,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN b.delivery_instructions ELSE NULL END AS delivery_instructions,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN c.phone ELSE NULL END AS consumer_phone,
+        CASE WHEN d.assignment_id=b.current_assignment_id AND b.agent_id=d.agent_id AND d.state IN ('consumer_approved','out_for_delivery') THEN COALESCE(b.service_address,c.address) ELSE NULL END AS consumer_address,
+        a.agency_name,b.current_assignment_id
+        FROM delivery_assignments d JOIN bookings b ON b.booking_id=d.booking_id
+        JOIN consumers c ON c.consumer_id=b.consumer_id JOIN agencies a ON a.agency_id=b.agency_id
+        LEFT JOIN inventory_reservations ir ON ir.booking_id=b.booking_id
+        WHERE d.agent_id=%s AND d.booking_id=%s AND d.assignment_id=b.current_assignment_id
+        LIMIT 1""", (agent_id, booking_id))
     return rows[0] if rows else None
 
 
@@ -151,10 +169,32 @@ def post_chat_message(booking_id, actor, message):
 
 def get_delivery_agents_metrics(agency_id=None):
     where = " WHERE a.agency_id=%s" if agency_id is not None else ""
-    return execute_query(f"""SELECT a.agent_id,a.full_name,a.phone,a.agency_id,a.approval_status,a.availability,a.is_active,
-        g.agency_name,COUNT(CASE WHEN d.state='delivered' THEN 1 END) AS total_deliveries,
-        COUNT(CASE WHEN d.state IN ('assigned','agent_accepted','consumer_approved','out_for_delivery') THEN 1 END) AS active_deliveries
+    rows = execute_query(f"""SELECT a.agent_id,a.full_name,a.phone,a.agency_id,a.approval_status,a.availability,a.is_active,
+        a.created_at,a.reviewed_at,a.review_reason,g.agency_name,
+        COUNT(CASE WHEN d.state='delivered' THEN 1 END) AS total_deliveries,
+        COUNT(CASE WHEN d.state IN ('assigned','agent_accepted','consumer_approved','out_for_delivery') THEN 1 END) AS active_deliveries,
+        COALESCE(r.average_rating,0) AS average_rating,
+        COALESCE(r.rating_count,0) AS rating_count
         FROM delivery_agents a JOIN agencies g ON g.agency_id=a.agency_id
-        LEFT JOIN delivery_assignments d ON d.agent_id=a.agent_id{where}
-        GROUP BY a.agent_id,a.full_name,a.phone,a.agency_id,a.approval_status,a.availability,a.is_active,g.agency_name""",
+        LEFT JOIN delivery_assignments d ON d.agent_id=a.agent_id
+        LEFT JOIN (
+            SELECT agent_id, ROUND(AVG(delivery_agent_rating),1) AS average_rating, COUNT(delivery_agent_rating) AS rating_count
+            FROM bookings WHERE delivery_status='delivered' AND delivery_agent_rating IS NOT NULL GROUP BY agent_id
+        ) r ON r.agent_id=a.agent_id{where}
+        GROUP BY a.agent_id,a.full_name,a.phone,a.agency_id,a.approval_status,a.availability,a.is_active,
+                 a.created_at,a.reviewed_at,a.review_reason,g.agency_name,r.average_rating,r.rating_count
+        ORDER BY a.agent_id DESC""",
         (agency_id,) if where else ())
+    for row in rows:
+        row["average_rating"] = float(row["average_rating"]) if row.get("average_rating") else 0.0
+        if not row["is_active"] or row["approval_status"] in {"suspended", "rejected"}:
+            row["current_status"] = "deactivated"
+        elif row["approval_status"] != "approved":
+            row["current_status"] = "pending"
+        elif row["active_deliveries"] > 0:
+            row["current_status"] = "active_delivery"
+        elif row["availability"]:
+            row["current_status"] = "idle"
+        else:
+            row["current_status"] = "unavailable"
+    return rows

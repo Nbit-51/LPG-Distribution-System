@@ -57,9 +57,20 @@ def get_invoices_by_consumer(consumer_id):
     return execute_query(BASE + " WHERE i.consumer_id=%s ORDER BY i.issued_at DESC", (consumer_id,))
 
 
-def get_all_invoices(page=1, page_size=20, agency_id=None):
-    where = " WHERE i.agency_id=%s" if agency_id is not None else ""
-    params = (agency_id,) if agency_id is not None else ()
-    total = execute_query("SELECT COUNT(*) AS t FROM invoices i" + where, params)[0]["t"]
-    rows = execute_query(BASE + where + " ORDER BY i.issued_at DESC LIMIT %s OFFSET %s", params + (page_size, (page - 1) * page_size))
+def get_all_invoices(page=1, page_size=20, agency_id=None, payment_status=None, search=None):
+    clauses, params = [], []
+    if agency_id is not None:
+        clauses.append("i.agency_id=%s")
+        params.append(agency_id)
+    if payment_status:
+        clauses.append("i.payment_status=%s")
+        params.append(payment_status)
+    if search and search.strip():
+        term = "%" + search.strip() + "%"
+        clauses.append("(i.invoice_number LIKE %s OR c.full_name LIKE %s)")
+        params.extend((term, term))
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    count_join = " JOIN consumers c ON i.consumer_id=c.consumer_id" if search and search.strip() else ""
+    total = execute_query("SELECT COUNT(*) AS t FROM invoices i" + count_join + where, tuple(params))[0]["t"]
+    rows = execute_query(BASE + where + " ORDER BY i.issued_at DESC LIMIT %s OFFSET %s", tuple(params) + (page_size, (page - 1) * page_size))
     return {"total": total, "results": rows}

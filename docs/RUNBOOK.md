@@ -17,6 +17,7 @@ database or default administrator password.
 | `ENVIRONMENT` | Set exactly `production` for hosted production configuration checks. |
 | `SECRET_KEY` | Persistent random value; at least 32 characters in production. Rotation invalidates signed tokens. |
 | `CORS_ORIGINS` | JSON array of exact allowed cross-origin frontend origins; `[]` supports the same-origin UI. |
+| `TRUST_PROXY_HEADERS`, `TRUSTED_PROXY_HOSTS` | Opt-in forwarding trust (`false` and `127.0.0.1` locally; enabled behind Render/Nginx reverse proxies). |
 | `PUBLIC_BASE_URL` | Public HTTPS origin for a deployment. |
 | `PAYMENT_MODE` | `sandbox` by default; only alternative is `razorpay_test`. |
 | `DELIVERY_OTP_MINUTES` | Default 15; delivery verification clamps validity to 1-30 minutes. |
@@ -71,6 +72,8 @@ form. Reset email still requires configured SMTP; a page alone does not send mai
    approved available agent. Follow [API Workflows](API_WORKFLOWS.md) for delivery.
 6. Review rejected/expired approvals, failed deliveries, support tickets and refunds.
    Approval expires after 24 hours and requires reassignment, not automatic consent.
+   Use the dashboard **Run maintenance sweep** button or `POST /operations/maintenance/sweep`
+   (or a cron job hitting that operator endpoint) to batch-expire overdue approvals and update shortage alerts.
 
 ## Diagnostics And Maintenance
 

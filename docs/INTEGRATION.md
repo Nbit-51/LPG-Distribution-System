@@ -10,10 +10,9 @@ Completed checks are tracked separately:
 | Check | Outcome |
 | --- | --- |
 | Clean `.venv-rebuild`, Python 3.14.2 | Installation completed; `pip check` found no issues. |
-| Disposable local MySQL API run | All 16 check groups passed, including `v005_documents`, private-photo access and confirmation audit. |
-| Full suite | 160 passed, 1 skipped; 159 subtests. The skip is the optional Playwright mock-browser fixture. |
-| Actual browser | Landing desktop/mobile canvas, consumer sign-in/data and mobile overflow, and custom Algorithm Lab comparison checked successfully. |
-| Request-size/current-login assertions | Final non-serve rerun passed 411/413 upload guards and login activation; exact generated DB and photos cleaned up. |
+| Offline full `pytest` suite (latest) | **175 passed, 1 skipped** (`RUN_FRONTEND_BROWSER_TESTS=1` opt-in Playwright fixture); **186 subtests** passed, including strict zero-inline-script CSP, JS AST checks (`node --check`), proxy IP trust, two-phase HTTP locks, waitlist, empty returns, forecast/rebalancing, SSE broker, and `v006` migration registry. |
+| Disposable local MySQL API run | Historical run passed 16 check groups through `v005_documents` before recent rebuild additions; not re-executed in this workspace (no MySQL daemon running). Re-run `python -m scripts.verify_integration` against disposable local MySQL before release to verify `v006_performance_indexes`. |
+| Live Playwright browser check | Not executed in this workspace (`playwright` Node package unavailable); verified earlier on 1265 x 712 desktop and 375 x 811 mobile builds. Re-run `RUN_FRONTEND_BROWSER_TESTS=1` in an environment with Playwright before release. |
 | Production migration/deployment | Not performed or verified. |
 
 Installation, API integration, the full suite and actual-browser checks are
@@ -132,8 +131,8 @@ results. The optional Playwright mock-browser fixture was skipped in the full
 suite; that skip does not mean the actual browser checks above were omitted.
 These observations cover the inspected views, not every device or interaction.
 
-Rebuilt frontend assets have the `?v=20261016-rebuild` query version to avoid
-reusing old asset URLs. Middleware sends `no-cache` for HTML/JavaScript/CSS unless
+Rebuilt frontend assets have the `?v=20261209-v2` query version to avoid
+reusing old asset URLs under strict `script-src 'self'` CSP. Middleware sends `no-cache` for HTML/JavaScript/CSS unless
 the request is authenticated, when `no-store` takes precedence. These are current
 source contracts, not a claim that a hosted CDN has been validated. Confirm the
 active HTML/asset version when reproducing browser checks.

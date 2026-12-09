@@ -206,7 +206,11 @@ def get_document_file(document_id, user):
         size = path.stat().st_size
         if size != record["size_bytes"] or size > MAX_BYTES:
             raise HTTPException(409, "Document integrity check failed. Contact your agency.")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]:
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(65536):
+                hasher.update(chunk)
+        if hasher.hexdigest() != record["sha256"]:
             raise HTTPException(409, "Document integrity check failed. Contact your agency.")
     except OSError:
         raise HTTPException(404, "Document file is unavailable.") from None

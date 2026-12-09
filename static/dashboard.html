@@ -1,5 +1,87 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Operations - LPG System</title><link rel="stylesheet" href="/static/css/main.css?v=20261016-rebuild"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.11.0/dist/tabler-icons.min.css"></head>
-<body><div class="app-shell"><div id="sidebar-mount"></div><main class="main-content operations"><header class="page-header"><div><p class="eyebrow">DISTRIBUTION MANAGEMENT</p><h1 class="page-title">Operations</h1></div><div class="header-actions"><a class="btn btn-outline" href="/simulator-page"><i class="ti ti-flask"></i> Algorithm Lab</a><button class="btn btn-primary" id="refresh"><i class="ti ti-refresh"></i> Refresh</button></div></header>
-<form class="ops-filters" id="filters"><label>Agency<select id="agency"><option value="">All authorized agencies</option></select></label><label>From<input id="from" type="date"></label><label>To<input id="to" type="date"></label><button class="btn btn-secondary" type="submit"><i class="ti ti-filter"></i> Apply</button></form><p id="status" class="inline-status" role="status">Loading operations...</p><section class="ops-metrics" id="metrics" aria-label="Operational totals"></section>
-<nav class="ops-tabs" aria-label="Operational views"><button class="active" data-tab="overview">Overview</button><button data-tab="dispatch">Dispatch</button><button data-tab="approvals">Approvals</button><button data-tab="support">Support</button><button data-tab="payments">Payments</button><button data-tab="events">Activity</button></nav><div id="view" class="ops-view"></div>
-</main></div><div id="toast-container"></div><script src="/static/js/utils.js?v=20261016-rebuild"></script><script src="/static/js/layout.js?v=20261016-rebuild"></script><script src="/static/js/operations.js?v=20261016-rebuild"></script></body></html>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Operations - LPG System</title>
+  <link rel="stylesheet" href="/static/css/main.css?v=20261209-v2">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.31.0/dist/tabler-icons.min.css">
+</head>
+<body>
+<div class="app-shell">
+  <div id="sidebar-mount"></div>
+  <main class="main-content operations">
+    <header class="page-header">
+      <div>
+        <p class="eyebrow">DISTRIBUTION MANAGEMENT</p>
+        <h1 class="page-title">Operations</h1>
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-secondary" id="run-sweep" type="button" hidden><i class="ti ti-clock-check" aria-hidden="true"></i> Run maintenance sweep</button>
+        <a class="btn btn-outline" href="/simulator-page"><i class="ti ti-flask" aria-hidden="true"></i> Algorithm Lab</a>
+        <button class="btn btn-primary" id="refresh" type="button"><i class="ti ti-refresh" aria-hidden="true"></i> Refresh</button>
+      </div>
+    </header>
+
+    <form class="ops-filters" id="filters">
+      <label for="agency">Agency
+        <select id="agency"><option value="">All authorized agencies</option></select>
+      </label>
+      <label for="from">From
+        <input id="from" type="date">
+      </label>
+      <label for="to">To
+        <input id="to" type="date">
+      </label>
+      <button class="btn btn-secondary" type="submit"><i class="ti ti-filter" aria-hidden="true"></i> Apply</button>
+    </form>
+
+    <p id="status" class="inline-status" role="status" aria-live="polite">Loading operations...</p>
+    <section class="ops-metrics" id="metrics" aria-label="Operational totals"></section>
+    <section class="ops-insights" id="insights" aria-label="Demand forecast and stock rebalancing" hidden></section>
+
+    <nav class="ops-tabs" aria-label="Operational views">
+      <button type="button" class="active" data-tab="overview">Overview</button>
+      <button type="button" data-tab="dispatch">Dispatch</button>
+      <button type="button" data-tab="approvals">Approvals</button>
+      <button type="button" data-tab="support">Support</button>
+      <button type="button" data-tab="payments">Payments</button>
+      <button type="button" data-tab="events">Activity</button>
+    </nav>
+    <div id="view" class="ops-view"></div>
+  </main>
+</div>
+
+<dialog id="ticket-dialog" class="modal-content" aria-labelledby="ticket-dialog-title">
+  <form id="ticket-form">
+    <div class="modal-header">
+      <h2 id="ticket-dialog-title" class="modal-title">Update support ticket</h2>
+      <button id="close-ticket-dialog" type="button" class="modal-close" title="Close" aria-label="Close ticket dialog"><i class="ti ti-x" aria-hidden="true"></i></button>
+    </div>
+    <div class="form-group">
+      <label for="ticket-status">Ticket status</label>
+      <select id="ticket-status" name="status" required>
+        <option value="open">Open</option>
+        <option value="in_progress">In progress</option>
+        <option value="resolved">Resolved</option>
+        <option value="closed">Closed</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label for="ticket-message">Response to consumer</label>
+      <textarea id="ticket-message" name="message" rows="3" maxlength="2000" placeholder="Enter status update or resolution details..."></textarea>
+    </div>
+    <p id="ticket-error" class="inline-status" role="alert"></p>
+    <div class="modal-footer">
+      <button id="cancel-ticket-dialog" type="button" class="btn btn-secondary">Cancel</button>
+      <button id="save-ticket" type="submit" class="btn btn-primary">Save ticket update</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast-container"></div>
+<script src="/static/js/utils.js?v=20261209-v2"></script>
+<script src="/static/js/layout.js?v=20261209-v2"></script>
+<script src="/static/js/operations.js?v=20261209-v2" defer></script>
+</body>
+</html>

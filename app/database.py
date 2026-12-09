@@ -12,9 +12,27 @@ _pool_lock = threading.Lock()
 # ContextVar to hold a connection for request-scoped connection reuse / transactions
 _conn_var = contextvars.ContextVar("db_connection", default=None)
 
-# Simple in-memory cache for static configurations
+# Thread-safe bounded cache for static configurations + idle-ping tracking
+_static_cache_lock = threading.Lock()
 _static_cache = {}
 _static_cache_expiry = {}
+MAX_STATIC_CACHE = 128
+
+_conn_last_used = {}
+PING_INTERVAL_SECONDS = 30.0
+
+
+def invalidate_static_cache():
+    with _static_cache_lock:
+        _static_cache.clear()
+        _static_cache_expiry.clear()
+
+
+def _conn_identity(conn):
+    raw_dict = getattr(conn, "__dict__", None)
+    if isinstance(raw_dict, dict) and "_cnx" in raw_dict:
+        return id(raw_dict["_cnx"])
+    return id(conn)
 
 def _get_pool():
     with _pool_lock:
@@ -47,10 +65,20 @@ def _initialize_pool():
 def get_connection():
     """Reconnect stale sessions without replacing an exhausted, bounded pool."""
     conn = _get_pool().get_connection()
+    ident = _conn_identity(conn)
+    now = time.monotonic()
+    with _pool_lock:
+        last_used = _conn_last_used.get(ident, 0.0)
+    if now - last_used <= PING_INTERVAL_SECONDS:
+        return conn
     try:
         conn.ping(reconnect=True, attempts=2, delay=1)
+        with _pool_lock:
+            _conn_last_used[ident] = time.monotonic()
         return conn
     except Exception:
+        with _pool_lock:
+            _conn_last_used.pop(ident, None)
         conn.close()
         raise
 
@@ -73,7 +101,11 @@ def db_session(autocommit=True):
         yield conn
         if autocommit:
             conn.commit()
+        with _pool_lock:
+            _conn_last_used[_conn_identity(conn)] = time.monotonic()
     except Exception:
+        with _pool_lock:
+            _conn_last_used.pop(_conn_identity(conn), None)
         conn.rollback()
         raise
     finally:
@@ -94,8 +126,9 @@ def execute_query(query, params=(), fetch=True):
     if is_cacheable:
         cache_key = (query, tuple(params))
         now = time.time()
-        if cache_key in _static_cache and now < _static_cache_expiry.get(cache_key, 0):
-            return _static_cache[cache_key]
+        with _static_cache_lock:
+            if cache_key in _static_cache and now < _static_cache_expiry.get(cache_key, 0):
+                return _static_cache[cache_key]
 
     # Check if inside an active session/transaction
     active_conn = _conn_var.get()
@@ -106,8 +139,12 @@ def execute_query(query, params=(), fetch=True):
             if fetch:
                 res = cursor.fetchall()
                 if is_cacheable:
-                    _static_cache[cache_key] = res
-                    _static_cache_expiry[cache_key] = time.time() + 30.0 # Cache for 30 seconds
+                    with _static_cache_lock:
+                        if len(_static_cache) >= MAX_STATIC_CACHE:
+                            _static_cache.clear()
+                            _static_cache_expiry.clear()
+                        _static_cache[cache_key] = res
+                        _static_cache_expiry[cache_key] = time.time() + 30.0
                 return res
             else:
                 return cursor.lastrowid
@@ -123,14 +160,24 @@ def execute_query(query, params=(), fetch=True):
         if fetch:
             res = cursor.fetchall()
             conn.commit()
+            with _pool_lock:
+                _conn_last_used[_conn_identity(conn)] = time.monotonic()
             if is_cacheable:
-                _static_cache[cache_key] = res
-                _static_cache_expiry[cache_key] = time.time() + 30.0
+                with _static_cache_lock:
+                    if len(_static_cache) >= MAX_STATIC_CACHE:
+                        _static_cache.clear()
+                        _static_cache_expiry.clear()
+                    _static_cache[cache_key] = res
+                    _static_cache_expiry[cache_key] = time.time() + 30.0
             return res
         else:
             conn.commit()
+            with _pool_lock:
+                _conn_last_used[_conn_identity(conn)] = time.monotonic()
             return cursor.lastrowid
     except Exception:
+        with _pool_lock:
+            _conn_last_used.pop(_conn_identity(conn), None)
         conn.rollback()
         raise
     finally:

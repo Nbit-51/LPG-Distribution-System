@@ -32,10 +32,12 @@ def get_all_invoices(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     agency_id: int | None = None,
+    payment_status: str | None = Query(None, max_length=24),
+    search: str | None = Query(None, max_length=100),
     user=Depends(admin)
 ):
     try:
-        return service.get_all_invoices(page, page_size, scope(user, agency_id))
+        return service.get_all_invoices(page, page_size, scope(user, agency_id), payment_status=payment_status, search=search)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

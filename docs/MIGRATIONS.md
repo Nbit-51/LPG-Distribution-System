@@ -52,7 +52,8 @@ step, not concurrently from every web process. The final check should report
 | `v002_payments` | Adds payments, paise wallet accounts/ledger, refunds, webhook events, addresses/preferences and booking/invoice metadata. Does not import legacy wallet balances. |
 | `v003_delivery` | Adds pending agent approvals, assignment/event/verification tables and support history. Agents require manual review; old QR records do not become new delivery proofs. |
 | `v004_inventory` | Adds reservations, balances, movements and agency policy versions. Initializes opening reservations from existing allocations; does not fabricate historical movements. |
-| `v005_documents` | Private photo metadata table/index with owner/agency, random storage key, MIME, SHA-256 and bounded size. Bytes stay in `PRIVATE_UPLOAD_DIR`; it does not upload files or approve KYC/agents. Included in the successful disposable-MySQL API run, not applied to production. |
+| `v005_documents` | Private photo metadata table/index with owner/agency, random storage key, MIME, SHA-256 and bounded size. Bytes stay in `PRIVATE_UPLOAD_DIR`; it does not upload files or approve KYC/agents. |
+| `v006_performance_indexes` | Additive composite indexes across `bookings` (`agency_id, created_at`, `agency_id, delivery_status`), `invoices` (`agency_id, payment_status`, `booking_id`), `consumers` (`agency_id, kyc_status`), and `allocations` (`allocated_at, allocation_id`). Idempotent via `add_index`. |
 
 Existing legacy data/schema may still require reconciliation. In particular, old
 bookings without trusted paise totals cannot be dispatched by bypassing payment

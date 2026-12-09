@@ -13,7 +13,7 @@ The browser sign-in route is `/login` (current `login.html`); password-reset UI 
 `/auth/password-reset`; email delivery requires SMTP configuration.
 Authenticated responses use `Cache-Control: no-store`. Unauthenticated HTML,
 JavaScript and CSS use `no-cache` revalidation; rebuilt frontend asset URLs carry
-`?v=20261016-rebuild` to avoid stale scripts/styles.
+`?v=20261209-v2` and run under strict `script-src 'self'` CSP with no inline scripts.
 
 ## Authority
 
@@ -37,10 +37,13 @@ is limited to signup data, not inventory or internal administration.
 2. Use consumer portal/profile, address and quote routes under `/consumers/portal`.
    Booking rules require reviewed KYC, the connection's cylinder type, available
    stock, quota/refill eligibility and no conflicting active refill booking.
-3. `POST /bookings/` accepts quantity, address selection, delivery preferences,
-   `payment_method` (`wallet` or `razorpay`) and an `idempotency_key`. The server
-   determines consumer/agency scope and price. Requests are dated today; delivery
-   preferences do not backdate queue priority. Follow [Payments](PAYMENTS.md).
+3. `POST /bookings/` (or `/consumers/portal/book`) accepts quantity, address selection,
+   delivery preferences, `payment_method` (`wallet` or `razorpay`), `idempotency_key`,
+   and opt-in `allow_waitlist` (default `false`). When enabled, consumers can queue
+   refill requests even while agency stock is `0`; priority allocation reserves stock
+   once replenished. Server always determines consumer/agency scope and price.
+   Requests are dated today; delivery preferences do not backdate queue priority.
+   Follow [Payments](PAYMENTS.md).
 4. An operator receives stock with `POST /supply/` and runs
    `POST /allocation/run/{agency_id}`. Reservations consume available stock under
    transaction/agency locking. Partial reservations retain the request/invoice and
@@ -63,8 +66,12 @@ is limited to signup data, not inventory or internal administration.
    `POST /consumer/bookings/{booking_id}/verification`; keep OTP/QR secret.
 9. The assigned approved agent calls
    `POST /agent/bookings/{booking_id}/complete` with
-   `{"assignment_id":ASSIGNMENT_ID,"method":"otp","code":"CONSUMER_CODE"}`.
-   `method: "qr"` uses the issued QR token. Completion verifies the current
+   `{"assignment_id":ASSIGNMENT_ID,"method":"otp","code":"CONSUMER_CODE","empty_returned":0}`.
+   `method: "qr"` uses the QR token generated from `GET /qr/{booking_id}` (either
+   scanned in `/delivery-portal` via browser `BarcodeDetector` or entered directly).
+   Post-delivery empty cylinder returns can also be recorded via
+   `POST /agent/bookings/{booking_id}/empty-return` or
+   `POST /supply/bookings/{booking_id}/empty-return`. Completion verifies the current
    assignment, consent, state, proof, expiry/attempt limits and payment.
 
 The primary assignment path is:
@@ -98,24 +105,34 @@ expiry/use/revocation timestamps, attempts and delivery events. This read-only
 response excludes OTPs, QR secrets, nonces and stored hashes. It is not an admin
 delivery-completion or proof-generation endpoint and does not bypass consumer consent.
 
-## Simulation And External Services
+## Operations, Real-Time Streams & Simulation
+
+- `GET /events/stream`: authenticated Server-Sent Events (`text/event-stream`, `Cache-Control: no-store`,
+  `X-Accel-Buffering: no`) delivering scoped `audit` / `notification` triggers for consumers, agents,
+  and administrators without holding MySQL connections open.
+- `GET /admin/demand-forecast[?agency_id=N]`: computes 28-day empirical weekday patterns, 7-day
+  demand projections, `days_of_supply`, shortage risk, and (for superadmins) intra-region
+  rebalancing transfer suggestions actionable via `POST /supply/transfers`.
+- `POST /operations/maintenance/sweep[?agency_id=N]`: operator endpoint to expire overdue 24h
+  consumer approvals and upsert current daily `shortage_alerts`.
+- `GET /allocation/live-snapshot/{agency_id}`: returns an anonymized snapshot of pending/approved
+  bookings, active policy caps, ageing rate and current stock for dry-run comparison in Algorithm Lab.
+- `GET /agencies/manage` and `GET /invoices/admin` accept server-side `search` queries (`payment_status` filter as well on `/invoices/admin`).
 
 `POST /allocation/simulate` is a public, validated, bounded in-memory comparison;
 it has no database calls and never executes an operational allocation. The lab
 may save scenarios in the browser, not as shared production records.
 `POST /allocation/run/{agency_id}` is a separate authenticated operator action.
 
-Live location is explicitly unavailable. The KYC reference endpoint is distinct
-from the private-photo modules. Their scoped API is `GET /documents/`,
-`POST /documents/` and `GET /documents/{document_id}/file`. These routes are registered
-and included in the successful 16-group disposable-MySQL API run. The full suite
-also passed; new request-size integration assertions await the non-serve rerun.
-For upload POSTs, missing
-or invalid `Content-Length` yields 411; a declared request over 5 MiB yields 413.
+Live GPS location is explicitly unavailable. Statistical cylinder cadence in
+`GET /consumers/cylinder-status` computes average cycle days only when >= 2 historical
+deliveries exist (`estimate_only: true`) and does not claim live sensor telemetry.
+The KYC reference endpoint is distinct from the private-photo modules (`GET /documents/`,
+`POST /documents/` and `GET /documents/{document_id}/file`).
+For upload POSTs, missing or invalid `Content-Length` yields 411; a declared request over 5 MiB yields 413.
 The actual JPEG/PNG photo limit remains 4 MiB after decoding/re-encoding. See
 [Private Documents](PRIVATE_DOCUMENTS.md) for the actual multipart/validation
 contract. Neither photo submission nor a KYC reference establishes identity or
-changes approval automatically. In-app notifications do not imply SMS/email
+changes approval automatically. In-app notifications and SSE updates do not imply external SMS/email
 delivery; only the configured password-reset SMTP flow sends reset emails.
-All payment modes remain test-only. See [Integration Checks](INTEGRATION.md) for
-what the local end-to-end run actually verified.
+All payment modes remain test-only. See [Integration Checks](INTEGRATION.md) for current verification scope.

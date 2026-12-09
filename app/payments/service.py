@@ -141,6 +141,8 @@ def create_order(consumer_id, purpose, idempotency_key, amount_paise=None, booki
     if not consumers or not consumers[0]["is_active"]:
         raise ValueError("Consumer is inactive.")
     agency_id = consumers[0]["agency_id"]
+    ref = reference("PAY")
+    creating_payment_id = None
     with transaction():
         execute_query("SELECT agency_id FROM agencies WHERE agency_id=%s FOR UPDATE", (agency_id,))
         _lock_consumer(consumer_id)
@@ -161,27 +163,44 @@ def create_order(consumer_id, purpose, idempotency_key, amount_paise=None, booki
             old = existing[0]
             if (old["amount_paise"], old["purpose"], old.get("booking_id")) != (amount_paise, purpose, booking_id):
                 raise ValueError("Idempotency key was already used for another order.")
+            if old.get("status") == "creating":
+                raise ValueError("Payment order creation is already in progress. Retry shortly.")
             return _payment_response(old)
         if booking:
             if booking["status"] == "cancelled" or booking.get("delivery_status") == "delivered" or booking.get("payment_status") in ("paid", "refunded"):
                 raise ValueError("Booking is no longer payable.")
             old = execute_query("SELECT * FROM payments WHERE booking_id=%s ORDER BY payment_id DESC LIMIT 1", (booking_id,))
-            if old:
+            if old and old[0].get("status") != "failed":
+                if old[0].get("status") == "creating":
+                    raise ValueError("Payment order creation is already in progress. Retry shortly.")
                 return _payment_response(old[0])
-        ref = reference("PAY")
         if settings.payment_mode == "sandbox":
             provider_order_id = reference("order_sandbox")
-        else:
-            order = RazorpayTestGateway().create_order(amount_paise, ref)
-            if order.get("amount") != amount_paise or order.get("currency") != "INR" or not order.get("id"):
-                raise GatewayError("Provider returned an invalid order.")
-            provider_order_id = order["id"]
-        payment_id = execute_query("""INSERT INTO payments
-            (reference,consumer_id,agency_id,booking_id,purpose,mode,amount_paise,provider_order_id,idempotency_key)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (ref, consumer_id, agency_id, booking_id, purpose, settings.payment_mode, amount_paise, provider_order_id, idempotency_key), fetch=False)
-        audit({"kind": "consumer", "id": consumer_id}, "payment.order_created", "payment", payment_id, {"mode": settings.payment_mode, "amount_paise": amount_paise})
-        return _payment_response(get_payment(provider_order_id))
+            payment_id = execute_query("""INSERT INTO payments
+                (reference,consumer_id,agency_id,booking_id,purpose,mode,amount_paise,provider_order_id,idempotency_key)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (ref, consumer_id, agency_id, booking_id, purpose, settings.payment_mode, amount_paise, provider_order_id, idempotency_key), fetch=False)
+            audit({"kind": "consumer", "id": consumer_id}, "payment.order_created", "payment", payment_id, {"mode": settings.payment_mode, "amount_paise": amount_paise})
+            return _payment_response(get_payment(provider_order_id))
+        creating_payment_id = execute_query("""INSERT INTO payments
+            (reference,consumer_id,agency_id,booking_id,purpose,mode,amount_paise,status,provider_order_id,idempotency_key)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'creating',%s,%s)""",
+            (ref, consumer_id, agency_id, booking_id, purpose, settings.payment_mode, amount_paise, "creating_" + ref, idempotency_key), fetch=False)
+    # Run outbound gateway HTTP outside DB transactions and agency row locks.
+    try:
+        order = RazorpayTestGateway().create_order(amount_paise, ref)
+        if order.get("amount") != amount_paise or order.get("currency") != "INR" or not order.get("id"):
+            raise GatewayError("Provider returned an invalid order.")
+        provider_order_id = order["id"]
+        with transaction():
+            changed = execute_update("UPDATE payments SET status='created',provider_order_id=%s WHERE payment_id=%s AND status='creating'", (provider_order_id, creating_payment_id))
+            if changed != 1:
+                raise GatewayError("Order reservation changed before provider confirmation.")
+            audit({"kind": "consumer", "id": consumer_id}, "payment.order_created", "payment", creating_payment_id, {"mode": settings.payment_mode, "amount_paise": amount_paise})
+            return _payment_response(get_payment(provider_order_id))
+    except Exception:
+        execute_update("DELETE FROM payments WHERE payment_id=%s AND status='creating'", (creating_payment_id,))
+        raise
 
 
 def validate_captured(payment, entity):

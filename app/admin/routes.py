@@ -1,12 +1,11 @@
 from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel
 from typing import Optional
-from app.database import execute_query
+from app.database import execute_query, invalidate_static_cache, transaction
 from app.auth.service import get_current_admin
 from app.consumers.schemas import KYCUpdate
 from app.core.access import principal, admin, operator, scope
 from app.core.events import audit
-from app.database import transaction
 from app.auth.service import require_superadmin
 
 
@@ -128,6 +127,7 @@ def update_policy(consumer_type: str, body: PolicyUpdate,
         execute_query(f"UPDATE priority_policies SET {set_clause} WHERE consumer_type = %s",tuple(fields.values()) + (consumer_type,), fetch=False)
         execute_query("INSERT INTO policy_versions(consumer_type,admin_id,policy) VALUES (%s,%s,%s)",(consumer_type,user["id"],json.dumps(fields)),fetch=False)
         audit(user,"policy_updated","policy",consumer_type,fields)
+    invalidate_static_cache()
     rows = execute_query(
         "SELECT * FROM priority_policies WHERE consumer_type = %s", (consumer_type,)
     )
@@ -161,6 +161,7 @@ def update_restriction(consumer_type: str, body: RestrictionUpdate,
         f"UPDATE booking_restrictions SET {set_clause} WHERE consumer_type = %s",
         tuple(fields.values()) + (consumer_type,), fetch=False,
     )
+    invalidate_static_cache()
     rows = execute_query(
         "SELECT * FROM booking_restrictions WHERE consumer_type = %s", (consumer_type,)
     )
@@ -189,88 +190,148 @@ def audit_log(
 
 @router.patch("/consumers/{consumer_id}/kyc")
 def admin_update_kyc(consumer_id: int, body: KYCUpdate, user=Depends(operator)):
+    from app.consumers.service import update_kyc_status
+    rows = execute_query("SELECT agency_id FROM consumers WHERE consumer_id=%s", (consumer_id,))
+    if not rows:
+        raise HTTPException(404, "Consumer not found.")
+    scope(user, rows[0]["agency_id"])
     try:
-        from app.consumers.service import update_kyc_status
-        rows=execute_query("SELECT agency_id FROM consumers WHERE consumer_id=%s",(consumer_id,))
-        if not rows:
-            raise HTTPException(404,"Consumer not found.")
-        scope(user,rows[0]["agency_id"])
         record = update_kyc_status(consumer_id, body.status)
-        if not record:
-            raise HTTPException(404, "Consumer not found.")
-        audit(user,"kyc_"+body.status,"consumer",consumer_id)
-        return record
-    except Exception as e:
-        raise HTTPException(500, f"Database error: {e}")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not record:
+        raise HTTPException(404, "Consumer not found.")
+    audit(user, "kyc_" + body.status, "consumer", consumer_id)
+    return record
 
 @router.get("/demand-forecast")
-def demand_forecast(_=Depends(require_superadmin)):
+def demand_forecast(agency_id: Optional[int] = Query(None), user=Depends(admin)):
     """
-    Predict demand for the next 7 days based on recent booking trends and give crisis warnings/recommendations.
+    Predict per-agency or global 7-day demand from 28-day empirical weekday patterns
+    and surface intra-region rebalancing transfer suggestions.
     """
     import datetime
-    from app.database import execute_query
-    
-    # Get recent daily demand velocity (sum of cylinders requested per day for last 14 days)
+    from app.supply.service import get_agency_summary
+
+    scoped_agency = scope(user, agency_id)
+    agency_filter = "AND agency_id = %s" if scoped_agency is not None else ""
+    params = (scoped_agency,) if scoped_agency is not None else ()
     history = execute_query(
-        """SELECT booking_date, SUM(cylinders_requested) AS qty
-           FROM bookings
-           WHERE booking_date >= DATE_SUB(CURDATE(), INTERVAL 14 DAY)
-             AND status != 'cancelled'
-           GROUP BY booking_date
-           ORDER BY booking_date ASC"""
+        f"""SELECT booking_date, SUM(cylinders_requested) AS qty
+            FROM bookings
+            WHERE booking_date >= DATE_SUB(CURDATE(), INTERVAL 28 DAY)
+              AND status != 'cancelled' {agency_filter}
+            GROUP BY booking_date
+            ORDER BY booking_date ASC""",
+        params,
     )
-    
-    # Calculate average daily velocity
-    if history:
-        avg_daily = sum(float(h["qty"]) for h in history) / len(history)
-    else:
-        # Fallback default if no history is present (e.g. fresh database)
-        avg_daily = 0
-        
-    # Get total available stock across all agencies
-    stock_rows = execute_query("SELECT SUM(available_cylinders) AS total FROM vw_agency_stock")
-    available_stock = float(stock_rows[0]["total"]) if stock_rows and stock_rows[0]["total"] is not None else 0.0
-    
-    # Generate 7-day forecast
+    weekday_totals = {}
+    weekday_counts = {}
+    for row in history:
+        bdate = row["booking_date"]
+        if isinstance(bdate, datetime.datetime):
+            bdate = bdate.date()
+        elif isinstance(bdate, str):
+            bdate = datetime.date.fromisoformat(bdate)
+        wd = bdate.weekday()
+        weekday_totals[wd] = weekday_totals.get(wd, 0.0) + float(row["qty"])
+        weekday_counts[wd] = weekday_counts.get(wd, 0) + 1
+
+    avg_daily = (sum(float(h["qty"]) for h in history) / len(history)) if history else 0.0
+    stocks = get_agency_summary(scoped_agency)
+    available_stock = float(sum(float(s.get("total_available") or 0) for s in stocks))
+
     forecast = []
     total_projected_demand = 0.0
     today = datetime.date.today()
     for i in range(1, 8):
         future_date = today + datetime.timedelta(days=i)
-        # Add a small organic fluctuation (e.g. Mon/Fri are slightly busier)
-        day_factor = 1.2 if future_date.weekday() in (0, 4) else 0.9
-        predicted_qty = round(avg_daily * day_factor, 1)
+        wd = future_date.weekday()
+        if weekday_counts.get(wd, 0) > 0 and avg_daily > 0:
+            wd_avg = weekday_totals[wd] / weekday_counts[wd]
+            factor = max(0.5, min(1.8, wd_avg / avg_daily))
+        else:
+            factor = 1.0
+        predicted_qty = round(avg_daily * factor, 1)
         forecast.append({
             "date": future_date.strftime("%Y-%m-%d"),
             "day": future_date.strftime("%a"),
-            "predicted_qty": predicted_qty
+            "predicted_qty": predicted_qty,
         })
         total_projected_demand += predicted_qty
-        
-    # Determine risk and recommendation
+
     shortage_risk = "Low"
     recommendation_title = "Supply Velocity Healthy"
     recommendation_desc = "Available cylinders are sufficient to meet projected 7-day demand."
     action_required = False
-    
     if available_stock < total_projected_demand:
         shortage_risk = "High"
-        recommendation_title = "CRITICAL: Stockout Imminent"
-        recommendation_desc = f"Projected 7-day demand ({total_projected_demand:.1f} cylinders) exceeds total available stock ({available_stock:.1f}). Recommend activating crisis mode immediately to cap commercial usage."
+        recommendation_title = "CRITICAL: Stockout Risk"
+        recommendation_desc = (
+            f"Projected 7-day demand ({total_projected_demand:.1f} cylinders) exceeds available stock "
+            f"({available_stock:.1f}). Review intra-region rebalancing or crisis caps."
+        )
         action_required = True
-    elif available_stock < total_projected_demand * 1.5:
+    elif available_stock < total_projected_demand * 1.5 and total_projected_demand > 0:
         shortage_risk = "Medium"
-        recommendation_title = "Warning: Moderate Shortage Risk"
-        recommendation_desc = f"Available stock ({available_stock:.1f}) offers thin headroom over projected 7-day demand ({total_projected_demand:.1f}). Monitor stock levels or prepare to activate crisis caps."
+        recommendation_title = "Warning: Thin Supply Headroom"
+        recommendation_desc = (
+            f"Available stock ({available_stock:.1f}) leaves thin margin over projected 7-day demand "
+            f"({total_projected_demand:.1f})."
+        )
         action_required = True
-        
+
+    rebalance_suggestions = []
+    if user.get("role") == "superadmin":
+        all_stocks = stocks if scoped_agency is None else get_agency_summary(None)
+        by_region = {}
+        for s in all_stocks:
+            reg = (s.get("region") or "").strip().lower()
+            if reg:
+                by_region.setdefault(reg, []).append(s)
+        for region_agencies in by_region.values():
+            needy = [
+                s for s in region_agencies
+                if int(s.get("total_available") or 0) <= int(s.get("reorder_threshold") or 50)
+            ]
+            donors = sorted(
+                [
+                    s for s in region_agencies
+                    if int(s.get("total_available") or 0) > int(s.get("reorder_threshold") or 50) * 1.5
+                ],
+                key=lambda x: int(x.get("total_available") or 0),
+                reverse=True,
+            )
+            for target in needy:
+                deficit = max(1, int(target.get("reorder_threshold") or 50) - int(target.get("total_available") or 0))
+                for donor in donors:
+                    if donor["agency_id"] == target["agency_id"]:
+                        continue
+                    surplus = int(donor.get("total_available") or 0) - int(int(donor.get("reorder_threshold") or 50) * 1.5)
+                    if surplus <= 0:
+                        continue
+                    qty = min(deficit, surplus)
+                    if qty > 0:
+                        rebalance_suggestions.append({
+                            "source_agency_id": donor["agency_id"],
+                            "source_agency_name": donor["agency_name"],
+                            "target_agency_id": target["agency_id"],
+                            "target_agency_name": target["agency_name"],
+                            "region": target.get("region"),
+                            "suggested_quantity": qty,
+                            "reason": f"{target['agency_name']} below reorder threshold ({target.get('total_available')}/{target.get('reorder_threshold')})",
+                        })
+                        break
+
     return {
+        "agency_id": scoped_agency,
         "forecast": forecast,
         "total_projected_demand": round(total_projected_demand, 1),
         "available_stock": available_stock,
+        "days_of_supply": round(available_stock / avg_daily, 1) if avg_daily > 0 else None,
         "shortage_risk": shortage_risk,
         "recommendation_title": recommendation_title,
         "recommendation_desc": recommendation_desc,
-        "action_required": action_required
+        "action_required": action_required,
+        "rebalance_suggestions": rebalance_suggestions,
     }

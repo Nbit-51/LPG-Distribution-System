@@ -1,5 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from app.core.access import admin, operator, scope
+from app.delivery import service as delivery_svc
+from app.delivery_agents.schemas import EmptyReturnCreate
 from app.supply.schemas import SupplyCreate, SupplyResponse, SupplyListResponse, TransferInput, AdjustmentInput
 from app.supply import service
 
@@ -52,6 +54,11 @@ def adjustment(body: AdjustmentInput, user=Depends(operator)):
         return service.adjust_stock(body.agency_id, body.delta, user, body.notes)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
+
+
+@router.post("/bookings/{booking_id}/empty-return")
+def operator_empty_return(booking_id: int, body: EmptyReturnCreate, user=Depends(operator)):
+    return delivery_svc.record_empty_return(booking_id, body.quantity, user)
 
 
 @router.get("/{stock_id}", response_model=SupplyResponse)

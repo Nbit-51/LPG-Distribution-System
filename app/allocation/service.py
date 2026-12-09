@@ -138,8 +138,25 @@ def detect_shortage(agency_id):
 def get_all_shortages(agency_id=None):
     where = "WHERE a.agency_id=%s" if agency_id is not None else ""
     params = (agency_id,) if agency_id is not None else ()
-    rows = execute_query(f"SELECT a.agency_id,a.agency_name,a.region FROM agencies a {where} ORDER BY a.agency_id", params)
-    return [{**row, **stats} for row in rows if (stats := detect_shortage(row["agency_id"]))["is_shortage"]]
+    rows = execute_query(f"""SELECT a.agency_id,a.agency_name,a.region,
+        COALESCE(d.demand,0) AS demand, COALESCE(s.supply,0) AS supply
+        FROM agencies a
+        LEFT JOIN (
+            SELECT agency_id, SUM(cylinders_requested-allocated_quantity) AS demand
+            FROM bookings WHERE status IN ('pending','approved') GROUP BY agency_id
+        ) d ON d.agency_id=a.agency_id
+        LEFT JOIN (
+            SELECT agency_id, SUM(cylinders_available) AS supply
+            FROM supply_stock GROUP BY agency_id
+        ) s ON s.agency_id=a.agency_id
+        {where} ORDER BY a.agency_id""", params)
+    results = []
+    for row in rows:
+        demand = int(row["demand"] or 0)
+        supply = int(row["supply"] or 0)
+        if demand > supply:
+            results.append({**row, "demand": demand, "supply": supply, "shortage": demand - supply, "is_shortage": True})
+    return results
 
 
 def get_demand_supply_report(agency_id=None):
@@ -151,6 +168,72 @@ def get_demand_supply_report(agency_id=None):
         FROM agencies a LEFT JOIN consumers c ON c.agency_id=a.agency_id
         LEFT JOIN bookings b ON b.consumer_id=c.consumer_id AND b.agency_id=a.agency_id
         {where} GROUP BY a.agency_id,a.agency_name,c.consumer_type""", params)
+
+
+def live_snapshot(agency_id):
+    """Anonymized operational queue snapshot for Algorithm Lab dry-run comparisons."""
+    crisis = is_crisis_active(agency_id)
+    policy = get_policy(agency_id)
+    policies = {row["consumer_type"]: row for row in policy["classes"]}
+    today = execute_query("SELECT CURDATE() today")[0]["today"]
+    if isinstance(today, str):
+        today = date.fromisoformat(today)
+    stock = execute_query("SELECT COALESCE(SUM(cylinders_available),0) AS total FROM supply_stock WHERE agency_id=%s", (agency_id,))[0]["total"]
+    pending = execute_query("""SELECT b.booking_id,b.cylinders_requested,b.allocated_quantity,b.booking_date,c.consumer_type
+        FROM bookings b JOIN consumers c ON c.consumer_id=b.consumer_id
+        WHERE b.agency_id=%s AND b.status IN ('pending','approved') AND c.is_active=TRUE
+        ORDER BY b.booking_date, b.booking_id LIMIT 5000""", (agency_id,))
+    bookings = []
+    for idx, row in enumerate(pending, start=1):
+        bdate = row["booking_date"]
+        if isinstance(bdate, datetime):
+            bdate = bdate.date()
+        elif isinstance(bdate, str):
+            bdate = date.fromisoformat(bdate)
+        remaining_qty = max(1, int(row["cylinders_requested"]) - int(row["allocated_quantity"] or 0))
+        bookings.append({
+            "booking_id": int(row["booking_id"]),
+            "consumer_name": f"{row['consumer_type'].title()} request #{idx}",
+            "consumer_type": row["consumer_type"],
+            "cylinders_requested": remaining_qty,
+            "booking_date": min(bdate, today).isoformat(),
+        })
+    return {
+        "agency_id": agency_id,
+        "available_stock": int(stock or 0),
+        "simulation_date": today.isoformat(),
+        "crisis_mode": crisis,
+        "ageing_rate": float(policy["ageing_rate"]),
+        "crisis_caps": {kind: policies[kind]["crisis_max"] for kind in CLASSES if kind in policies},
+        "bookings": bookings,
+        "anonymized": True,
+    }
+
+
+def sweep_maintenance(agency_id=None, actor=None):
+    """Expire overdue 24h consumer approvals and record daily shortage snapshots."""
+    from app.delivery import service as delivery_svc
+    where = "AND b.agency_id=%s" if agency_id is not None else ""
+    params = (agency_id,) if agency_id is not None else ()
+    overdue = execute_query(f"""SELECT d.booking_id
+        FROM delivery_assignments d JOIN bookings b ON b.booking_id=d.booking_id
+        WHERE d.state='agent_accepted' AND d.approval_deadline IS NOT NULL
+          AND d.approval_deadline <= UTC_TIMESTAMP() AND b.current_assignment_id=d.assignment_id {where}
+        LIMIT 200""", params)
+    expired_bookings = []
+    for row in overdue:
+        try:
+            delivery_svc.expire_approval(row["booking_id"], actor or {"kind": "admin", "id": None, "role": "superadmin"})
+            expired_bookings.append(row["booking_id"])
+        except Exception:
+            pass
+    shortages = get_all_shortages(agency_id)
+    for item in shortages:
+        execute_query("""INSERT INTO shortage_alerts (agency_id, demand_total, supply_total, alert_date, is_resolved)
+            VALUES (%s, %s, %s, CURDATE(), FALSE)
+            ON DUPLICATE KEY UPDATE demand_total=VALUES(demand_total), supply_total=VALUES(supply_total), is_resolved=FALSE""",
+            (item["agency_id"], item["demand"], item["supply"]), fetch=False)
+    return {"expired_approvals": expired_bookings, "shortages_recorded": len(shortages)}
 
 
 def get_allocation_history(agency_id=None, page=1, page_size=20):

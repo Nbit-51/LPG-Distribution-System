@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_from: str = ""
     private_upload_dir: str = "private_uploads"
+    trust_proxy_headers: bool = False
+    trusted_proxy_hosts: str = "127.0.0.1"
 
     @model_validator(mode="after")
     def validate_environment(self):

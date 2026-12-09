@@ -1,464 +1,136 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Delivery Agents - LPG System</title>
-<link rel="stylesheet" href="/static/css/main.css?v=20261016-rebuild">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css">
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>
-/* Extending main.css to support modal styling properly */
-.modal-overlay {
-  display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 1000;
-  align-items: center; justify-content: center; padding: 20px; backdrop-filter: blur(4px);
-}
-.modal-overlay.open { display: flex; }
-.modal-content {
-  background: #0e0e1c; border: 1px solid rgba(255,255,255,0.07); border-radius: 18px;
-  width: 100%; max-width: 460px; box-shadow: 0 20px 60px rgba(0,0,0,0.5); overflow: hidden;
-  position: relative; color: #ddddf0;
-}
-.modal-content::before {
-  content: ''; position: absolute; top: 0; left: 0; right: 0; height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(99,102,241,0.6), transparent);
-}
-.modal-header {
-  padding: 20px 24px; border-bottom: 1px solid rgba(255,255,255,0.07);
-  font-size: 16px; font-weight: 600; display: flex; justify-content: space-between; align-items: center;
-}
-.modal-body { padding: 20px 24px; }
-.modal-footer {
-  padding: 14px 24px 20px; border-top: 1px solid rgba(255,255,255,0.07);
-  display: flex; justify-content: flex-end; gap: 10px;
-}
-.form-group { margin-bottom: 14px; }
-.form-group label {
-  display: block; font-size: 11px; font-weight: 600; color: rgba(221,221,240,0.4);
-  margin-bottom: 6px; text-transform: uppercase; letter-spacing: .05em;
-}
-.form-group input, .form-group select {
-  width: 100%; padding: 10px 12px; background: rgba(255,255,255,0.04);
-  border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; color: #ddddf0;
-  outline: none; font-size: 13.5px;
-}
-.form-group input:focus, .form-group select:focus {
-  border-color: rgba(99,102,241,0.5);
-}
-.form-group select option { background: #0e0e1c; color: #ddddf0; }
-</style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Delivery Agents - LPG System</title>
+  <link rel="stylesheet" href="/static/css/main.css?v=20261209-v2">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.31.0/dist/tabler-icons.min.css">
 </head>
 <body>
 <div class="app-shell">
   <div id="sidebar-mount"></div>
-  <main class="main-content">
-    <div class="page-header">
+  <main class="main-content operations">
+    <header class="page-header">
       <div>
-        <div class="page-title">Delivery Agents</div>
-        <div class="page-sub">Register, track and manage delivery personnel</div>
+        <p class="eyebrow">FIELD LOGISTICS</p>
+        <h1 class="page-title">Delivery agents</h1>
+        <p class="page-sub">Application approvals, active dispatch load, ratings and verification photos</p>
       </div>
       <div class="header-actions">
-        <button class="btn btn-primary" onclick="openAddAgentModal()"><i class="ti ti-user-plus"></i> Add Agent</button>
+        <button id="refresh" class="btn btn-secondary" type="button" title="Refresh agents" aria-label="Refresh agents"><i class="ti ti-refresh" aria-hidden="true"></i> Refresh</button>
+        <button id="add-agent" class="btn btn-primary" type="button" hidden><i class="ti ti-plus" aria-hidden="true"></i> Add agent</button>
       </div>
+    </header>
+
+    <section id="agent-metrics" class="ops-metrics" aria-label="Delivery agent summary"></section>
+
+    <div class="ops-filters">
+      <label for="filter-search">Search
+        <input id="filter-search" type="search" placeholder="Name or phone" maxlength="100">
+      </label>
+      <label for="filter-agency">Agency
+        <select id="filter-agency"><option value="">All authorized agencies</option></select>
+      </label>
+      <label for="filter-approval">Approval status
+        <select id="filter-approval">
+          <option value="">All statuses</option>
+          <option value="pending">Pending approval</option>
+          <option value="approved">Approved</option>
+          <option value="suspended">Suspended</option>
+          <option value="rejected">Rejected</option>
+        </select>
+      </label>
     </div>
 
-    <!-- Fleet statistics widgets -->
-    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:16px; margin-bottom:20px;">
-       <div class="card" style="display:flex; justify-content:space-between; align-items:center; padding:18px;">
-          <div>
-             <div style="font-size:24px; font-weight:700; color:var(--text)" id="stat-total-fleet">0</div>
-             <div style="font-size:12px; color:var(--text3); margin-top:2px;">Total Fleet Size</div>
-          </div>
-          <span style="font-size:28px; opacity:0.8"><i class="ti ti-truck" style="color:var(--accent)"></i></span>
-       </div>
-       <div class="card" style="display:flex; justify-content:space-between; align-items:center; padding:18px;">
-          <div>
-             <div style="font-size:24px; font-weight:700; color:#fbbf24" id="stat-avg-rating">0.0 ★</div>
-             <div style="font-size:12px; color:var(--text3); margin-top:2px;">Average Fleet Rating</div>
-          </div>
-          <span style="font-size:28px; opacity:0.8"><i class="ti ti-star" style="color:#fbbf24"></i></span>
-       </div>
-       <div class="card" style="display:flex; justify-content:space-between; align-items:center; padding:18px;">
-          <div>
-             <div style="font-size:24px; font-weight:700; color:#10b981" id="stat-active-deliveries">0</div>
-             <div style="font-size:12px; color:var(--text3); margin-top:2px;">Active Deliveries</div>
-          </div>
-          <span style="font-size:28px; opacity:0.8"><i class="ti ti-bolt" style="color:#10b981"></i></span>
-       </div>
-    </div>
-    
-    <div class="card">
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>Name</th>
-              <th>Phone</th>
-              <th>Agency</th>
-              <th>Avg Rating</th>
-              <th>Status</th>
-              <th>Deliveries</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="agents-tbody">
-            <tr><td colspan="8" class="empty-state"><span class="spinner"></span> Loading agents...</td></tr>
-          </tbody>
-        </table>
-      </div>
+    <p id="status" class="inline-status" role="status" aria-live="polite">Loading delivery agents...</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Agent</th>
+            <th>Phone</th>
+            <th>Agency</th>
+            <th>Approval</th>
+            <th>Availability</th>
+            <th>Deliveries (Active / Total)</th>
+            <th>Rating</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="agents-tbody"></tbody>
+      </table>
     </div>
   </main>
 </div>
 
-<!-- ADD AGENT MODAL -->
-<div class="modal-overlay" id="add-agent-modal">
-  <div class="modal-content">
+<dialog id="agent-editor" class="modal-content" aria-labelledby="editor-title">
+  <form id="agent-form">
     <div class="modal-header">
-      <span style="font-weight:600">Register New Delivery Agent</span>
-      <button onclick="closeAddAgentModal()" style="background:none;border:none;color:rgba(221,221,240,0.5);font-size:20px;cursor:pointer"><i class="ti ti-x"></i></button>
+      <h2 id="editor-title" class="modal-title">Add delivery agent</h2>
+      <button id="close-editor" type="button" class="modal-close" title="Close" aria-label="Close agent dialog"><i class="ti ti-x" aria-hidden="true"></i></button>
     </div>
-    <div class="modal-body">
-      <div class="form-group">
-        <label>Full Name</label>
-        <input type="text" id="agent-name" placeholder="Enter full name" required>
-      </div>
-      <div class="form-group">
-        <label>Phone Number</label>
-        <input type="tel" id="agent-phone" placeholder="10-digit mobile number" maxlength="10" required>
-      </div>
-      <div class="form-group">
-        <label>Assigned Agency</label>
-        <select id="agent-agency-select">
-          <option value="">Loading agencies...</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label>Password</label>
-        <input type="password" id="agent-password" placeholder="Create agent password" required>
-      </div>
+    <div class="form-group">
+      <label for="a-name">Full name</label>
+      <input id="a-name" name="full_name" required minlength="2" maxlength="100">
     </div>
+    <div class="form-group">
+      <label for="a-phone">Phone number</label>
+      <input id="a-phone" name="phone" type="tel" inputmode="numeric" required minlength="8" maxlength="15">
+    </div>
+    <div class="form-group">
+      <label for="a-agency">Assigned agency</label>
+      <select id="a-agency" name="agency_id" required></select>
+    </div>
+    <div class="form-group">
+      <label for="a-password">Initial password</label>
+      <input id="a-password" name="password" type="password" required minlength="8" maxlength="72" autocomplete="new-password">
+      <small class="text-muted">At least 8 characters with uppercase, lowercase, number, and symbol.</small>
+    </div>
+    <p id="editor-error" class="inline-status" role="alert"></p>
     <div class="modal-footer">
-      <button class="btn btn-outline" onclick="closeAddAgentModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="submitAddAgent()">Register Agent</button>
+      <button id="cancel-editor" type="button" class="btn btn-secondary">Cancel</button>
+      <button id="save-agent" type="submit" class="btn btn-primary"><i class="ti ti-user-plus" aria-hidden="true"></i> Create agent</button>
     </div>
-  </div>
-</div>
+  </form>
+</dialog>
 
-<!-- AGENT TRACKING & PROFILE MODAL -->
-<div class="modal-overlay" id="tracker-modal">
-  <div class="modal-content" style="max-width: 600px;">
+<dialog id="agent-review-dialog" class="modal-content" aria-labelledby="review-title">
+  <form id="review-form">
     <div class="modal-header">
-      <span style="font-weight:600" id="tracker-modal-title">Agent profile</span>
-      <button onclick="closeAgentTracker()" style="background:none;border:none;color:rgba(221,221,240,0.5);font-size:20px;cursor:pointer"><i class="ti ti-x"></i></button>
+      <h2 id="review-title" class="modal-title">Review agent status</h2>
+      <button id="close-review" type="button" class="modal-close" title="Close" aria-label="Close review dialog"><i class="ti ti-x" aria-hidden="true"></i></button>
     </div>
-    <div class="modal-body" style="padding: 16px;">
-      <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:14px;">
-         <div>
-            <div style="font-size:11px; color:var(--text3); text-transform:uppercase;">Agent Name</div>
-            <div style="font-size:14px; font-weight:600; color:var(--text)" id="track-agent-name">--</div>
-         </div>
-         <div>
-            <div style="font-size:11px; color:var(--text3); text-transform:uppercase;">Phone</div>
-            <div style="font-size:14px; font-weight:600; color:var(--text)" id="track-agent-phone">--</div>
-         </div>
-         <div>
-            <div style="font-size:11px; color:var(--text3); text-transform:uppercase;">Assigned Agency</div>
-            <div style="font-size:14px; font-weight:600; color:var(--text)" id="track-agent-agency">--</div>
-         </div>
-         <div>
-            <div style="font-size:11px; color:var(--text3); text-transform:uppercase;">Status</div>
-            <div id="track-agent-status">--</div>
-         </div>
-      </div>
-      
-      <!-- Live Map container -->
-      <div class="form-group">
-         <label>Agency location</label>
-         <div id="agent-leaflet-map" style="height:220px; border-radius:10px; border:1px solid rgba(255,255,255,0.08); background:#0c0e18; overflow:hidden; position:relative;"></div>
-      </div>
-      
-      <!-- Performance Summary -->
-      <div style="margin-top:14px;">
-         <label style="display: block; font-size: 11px; font-weight: 600; color: rgba(221,221,240,0.4); margin-bottom: 6px; text-transform: uppercase;">Performance & Reviews</label>
-         <div style="display:flex; gap:10px;">
-            <div style="flex:1; background:rgba(255,255,255,0.02); padding:10px; border-radius:8px; text-align:center; border:1px solid rgba(255,255,255,0.04)">
-               <div style="font-size:16px; font-weight:700; color:var(--text)" id="track-agent-total-jobs">0</div>
-               <div style="font-size:10px; color:var(--text3)">Total Jobs</div>
-            </div>
-            <div style="flex:1; background:rgba(255,255,255,0.02); padding:10px; border-radius:8px; text-align:center; border:1px solid rgba(255,255,255,0.04)">
-               <div style="font-size:16px; font-weight:700; color:#fbbf24" id="track-agent-rating">0.0 ★</div>
-               <div style="font-size:10px; color:var(--text3)">Average Star</div>
-            </div>
-         </div>
-      </div>
+    <p id="review-summary" class="inline-status"></p>
+    <div class="form-group">
+      <label for="review-reason">Review reason (3 to 1000 characters)</label>
+      <textarea id="review-reason" name="reason" rows="3" minlength="3" maxlength="1000" required></textarea>
     </div>
-    <div class="modal-footer" style="padding:10px 16px 16px;">
-      <button class="btn btn-outline" style="width:100%" onclick="closeAgentTracker()">Close Profile</button>
+    <p id="review-error" class="inline-status" role="alert"></p>
+    <div class="modal-footer">
+      <button id="cancel-review" type="button" class="btn btn-secondary">Cancel</button>
+      <button id="submit-review" type="submit" class="btn btn-primary">Confirm decision</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="agent-detail-dialog" class="modal-content" aria-labelledby="detail-title">
+  <div class="modal-header">
+    <h2 id="detail-title" class="modal-title">Agent dossier</h2>
+    <button id="close-detail" type="button" class="modal-close" title="Close" aria-label="Close agent dossier"><i class="ti ti-x" aria-hidden="true"></i></button>
   </div>
-</div>
+  <dl id="detail-fields"></dl>
+  <h3 class="card-title">Verification documents</h3>
+  <p id="docs-status" class="inline-status"></p>
+  <div id="agent-docs-list" class="header-actions"></div>
+  <div id="agent-docs-preview"></div>
+  <div id="detail-actions" class="modal-footer"></div>
+</dialog>
 
 <div id="toast-container"></div>
-
-<script src="/static/js/utils.js?v=20261016-rebuild"></script>
-<script src="/static/js/layout.js?v=20261016-rebuild"></script>
-<script>
-requireAuth();
-renderSidebar('agents');
-
-var agenciesCache = [];
-var trackingMap = null;
-var trackingInterval = null;
-var agentMarker = null;
-var destinationMarker = null;
-var routeLine = null;
-
-function escapeHtml(value) {
-  return String(value == null ? '' : value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function hasBadAgentName(name) {
-  var value = String(name || '').trim();
-  if (!value) return true;
-  return !/\p{L}/u.test(value) || !/^[\p{L}\p{M} .'-]{1,100}$/u.test(value);
-}
-
-function cleanAgentName(agent) {
-  var value = String(agent.full_name || '').trim();
-  return hasBadAgentName(value) ? ('Agent #' + agent.agent_id) : value;
-}
-
-async function loadAgents() {
-  try {
-    if (agenciesCache.length === 0) {
-      await loadAgencies();
-    }
-    
-    var rawAgents = await api.get('/admin/delivery-agents/metrics');
-    var agents = rawAgents || [];
-    var tbody = document.getElementById('agents-tbody');
-    
-    var totalFleet = agents.length;
-    var totalRating = 0;
-    var agentsWithRatings = 0;
-    var activeDeliveries = 0;
-    
-    agents.forEach(function(a) {
-      if (a.average_rating > 0) {
-        totalRating += a.average_rating;
-        agentsWithRatings++;
-      }
-      activeDeliveries += a.active_deliveries;
-    });
-    
-    var avgRating = agentsWithRatings > 0 ? (totalRating / agentsWithRatings).toFixed(1) : '0.0';
-    
-    document.getElementById('stat-total-fleet').textContent = totalFleet;
-    document.getElementById('stat-avg-rating').textContent = avgRating + ' ★';
-    document.getElementById('stat-active-deliveries').textContent = activeDeliveries;
-    
-    tbody.innerHTML = agents.length ? agents.map(function(a) {
-      var statusBadge = '';
-      if (a.current_status === 'active_delivery') {
-         statusBadge = '<span class="badge" style="background:rgba(16,185,129,0.1); border:1px solid rgba(16,185,129,0.3); color:#34d399; font-weight:600; text-transform:uppercase; font-size:11px; padding:4px 8px; border-radius:4px; display:inline-flex; align-items:center; gap:4px;"><span style="width:6px; height:6px; background:#10b981; border-radius:50%; display:inline-block; box-shadow:0 0 8px #10b981"></span>Out for Delivery</span>';
-      } else if (a.current_status === 'idle') {
-         statusBadge = '<span class="badge" style="background:rgba(99,102,241,0.1); border:1px solid rgba(99,102,241,0.3); color:#818cf8; font-weight:600; text-transform:uppercase; font-size:11px; padding:4px 8px; border-radius:4px;">Idle / Available</span>';
-      } else {
-         statusBadge = '<span class="badge" style="background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.3); color:#f87171; font-weight:600; text-transform:uppercase; font-size:11px; padding:4px 8px; border-radius:4px;">Deactivated</span>';
-      }
-      
-      var deactBtn = a.is_active ? 
-        '<button class="btn btn-sm btn-danger" style="margin-right:6px" onclick="deactivateAgent(' + a.agent_id + ')">Deactivate</button>' : 
-        '<span style="color:#64748b;font-size:12px;margin-right:6px">Deactivated</span>';
-      
-      var displayName = cleanAgentName(a);
-      var agentForModal = Object.assign({}, a, { full_name: displayName });
-      var agentJson = escapeHtml(JSON.stringify(agentForModal));
-      var trackBtn = '<button class="btn btn-sm btn-outline" style="color:var(--accent); border-color:var(--accent); display:inline-flex; align-items:center; gap:4px;" onclick="openAgentTracker(' + agentJson + ')"><i class="ti ti-user"></i> Details</button>';
-      
-      var starRating = a.average_rating > 0 ? 
-        '<span style="color:#fbbf24; font-weight:600;">' + a.average_rating.toFixed(1) + ' ★</span>' : 
-        '<span style="color:var(--text3)">--</span>';
-      
-      return '<tr>' +
-        '<td>#' + a.agent_id + '</td>' +
-        '<td><strong>' + escapeHtml(displayName) + '</strong><div style="font-size:11px;color:var(--text3)">Joined ' + fmtDate(a.created_at) + '</div></td>' +
-        '<td>' + escapeHtml(a.phone) + '</td>' +
-        '<td>' + escapeHtml(a.agency_name || ('Agency #' + a.agency_id)) + '</td>' +
-        '<td>' + starRating + '</td>' +
-        '<td>' + statusBadge + '</td>' +
-        '<td><strong>' + a.total_deliveries + '</strong> completed</td>' +
-        '<td><div style="display:flex; align-items:center">' + deactBtn + trackBtn + '</div></td>' +
-      '</tr>';
-    }).join('') : emptyRow('No delivery agents registered.');
-  } catch(e) {
-    toast(e.message, 'error');
-  }
-}
-
-async function loadAgencies() {
-  try {
-    var res = await api.get('/agencies/?page_size=100');
-    agenciesCache = res.results || res.agencies || res || [];
-    var select = document.getElementById('agent-agency-select');
-    if (select) {
-      select.innerHTML = agenciesCache.length ? agenciesCache.map(function(a) {
-        return '<option value="' + a.agency_id + '">' + escapeHtml(a.agency_name) + ' (' + escapeHtml(a.region || 'No Region') + ')</option>';
-      }).join('') : '<option value="">No agencies available</option>';
-    }
-  } catch(e) {
-    console.error('Error loading agencies: ' + e.message);
-  }
-}
-
-function openAddAgentModal() {
-  document.getElementById('add-agent-modal').classList.add('open');
-  loadAgencies();
-}
-
-function closeAddAgentModal() {
-  document.getElementById('add-agent-modal').classList.remove('open');
-  document.getElementById('agent-name').value = '';
-  document.getElementById('agent-phone').value = '';
-  document.getElementById('agent-password').value = '';
-}
-
-async function submitAddAgent() {
-  var name = document.getElementById('agent-name').value.trim();
-  var phone = document.getElementById('agent-phone').value.trim();
-  var agencyId = document.getElementById('agent-agency-select').value;
-  var password = document.getElementById('agent-password').value;
-
-  if (!name || !phone || !agencyId || !password) {
-    toast('Please fill out all fields.', 'error');
-    return;
-  }
-
-  if (hasBadAgentName(name)) {
-    toast('Use a name with letters, spaces, apostrophes or hyphens.', 'error');
-    return;
-  }
-
-  if (!/^\d{10}$/.test(phone)) {
-    toast('Please enter a valid 10-digit phone number.', 'error');
-    return;
-  }
-
-  try {
-    await api.post('/admin/delivery-agents', {
-      full_name: name,
-      phone: phone,
-      agency_id: parseInt(agencyId),
-      password: password
-    });
-    toast('Delivery agent registered successfully!', 'success');
-    closeAddAgentModal();
-    loadAgents();
-  } catch(e) {
-    toast(e.message, 'error');
-  }
-}
-
-async function deactivateAgent(agentId) {
-  if (!confirm('Deactivate delivery agent #' + agentId + '? They will no longer be able to log in.')) return;
-  try {
-    await api.delete('/admin/delivery-agents/' + agentId);
-    toast('Delivery agent deactivated.', 'success');
-    loadAgents();
-  } catch(e) {
-    toast(e.message, 'error');
-  }
-}
-
-function openAgentTracker(agent) {
-  document.getElementById('track-agent-name').textContent = agent.full_name;
-  document.getElementById('track-agent-phone').textContent = agent.phone;
-  document.getElementById('track-agent-agency').textContent = agent.agency_name || ('Agency #' + agent.agency_id);
-  document.getElementById('track-agent-total-jobs').textContent = agent.total_deliveries;
-  document.getElementById('track-agent-rating').textContent = agent.average_rating > 0 ? (agent.average_rating.toFixed(1) + ' ★') : '0.0 ★';
-  
-  var statusBadge = '';
-  if (agent.current_status === 'active_delivery') {
-     statusBadge = '<span style="color:#34d399; font-weight:600;">Out for Delivery</span>';
-  } else if (agent.current_status === 'idle') {
-     statusBadge = '<span style="color:#818cf8; font-weight:600;">Idle / Available</span>';
-  } else {
-     statusBadge = '<span style="color:#f87171; font-weight:600;">Inactive</span>';
-  }
-  document.getElementById('track-agent-status').innerHTML = statusBadge;
-  
-  document.getElementById('tracker-modal').classList.add('open');
-  
-  setTimeout(function() {
-    initTrackerMap(agent);
-  }, 100);
-}
-
-function closeAgentTracker() {
-  document.getElementById('tracker-modal').classList.remove('open');
-  if (trackingInterval) {
-    clearInterval(trackingInterval);
-    trackingInterval = null;
-  }
-}
-
-function initTrackerMap(agent) {
-  if (trackingMap) {
-    trackingMap.remove();
-    trackingMap = null;
-  }
-  if (trackingInterval) {
-    clearInterval(trackingInterval);
-    trackingInterval = null;
-  }
-  
-  var agency = agenciesCache.find(function(ag) { return ag.agency_id === agent.agency_id; });
-  if (!agency || agency.latitude == null || agency.longitude == null) {
-    document.getElementById('agent-leaflet-map').textContent = 'Agency coordinates are unavailable. Live agent location is not being shared.';
-    return;
-  }
-  var agencyLat = parseFloat(agency.latitude);
-  var agencyLng = parseFloat(agency.longitude);
-  
-  trackingMap = L.map('agent-leaflet-map').setView([agencyLat, agencyLng], 14);
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '&copy; OpenStreetMap contributors'
-  }).addTo(trackingMap);
-  
-  var agencyIcon = L.divIcon({
-    html: '<div style="font-size:24px;">🏢</div>',
-    className: 'custom-div-icon',
-    iconSize: [24, 24],
-    iconAnchor: [12, 12]
-  });
-  
-  var bicycleIcon = L.divIcon({
-    html: '<div style="font-size:24px; filter:drop-shadow(0 0 4px #10b981);">🚴</div>',
-    className: 'custom-div-icon',
-    iconSize: [24, 24],
-    iconAnchor: [12, 12]
-  });
-
-  var homeIcon = L.divIcon({
-    html: '<div style="font-size:24px;">🏠</div>',
-    className: 'custom-div-icon',
-    iconSize: [24, 24],
-    iconAnchor: [12, 12]
-  });
-  
-  L.marker([agencyLat, agencyLng], {icon: agencyIcon})
-    .addTo(trackingMap)
-    .bindPopup('<b>' + escapeHtml(agent.agency_name || 'Agency') + '</b><br/>Agency location only. No live agent location is shared.')
-    .openPopup();
-}
-
-loadAgents();
-</script>
+<script src="/static/js/utils.js?v=20261209-v2"></script>
+<script src="/static/js/layout.js?v=20261209-v2"></script>
+<script src="/static/js/admin-agents.js?v=20261209-v2" defer></script>
 </body>
 </html>

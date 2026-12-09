@@ -4,7 +4,7 @@
   const $ = (id) => document.getElementById(id);
   const state = { tab: 'overview', me: null, addresses: [], notifications: [], bookings: [], page: 1,
     pageSize: 10, total: 0, config: null, order: null, detailId: null, ticketId: null, quote: null,
-    quoteVersion: 0, bookingVersion: 0, detailVersion: 0, walletPage: 1, paymentPage: 1, documentUrl: null, documentVersion: 0, action: null, toastTimer: null, otpTimer: null };
+    quoteVersion: 0, bookingVersion: 0, detailVersion: 0, walletPage: 1, paymentPage: 1, documentUrl: null, documentVersion: 0, action: null, toastTimer: null, otpTimer: null, streamStop: null, streamDebounce: null };
   const currency = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
   const label = (value) => String(value || 'Unavailable').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   const money = (paise) => Number.isSafeInteger(Number(paise)) && paise !== null && paise !== '' && paise !== undefined ? currency.format(Number(paise) / 100) : 'Unavailable';
@@ -303,6 +303,10 @@
     const eligibility = state.me.eligibility;
     if (eligibility?.eligible === false) { toast((eligibility.reasons || []).join(' ') || 'Your account is not eligible for a new refill yet.', true); return; }
     $('booking-form').reset(); set('booking-form-error', ''); $('book-date').min = day(); $('book-date').value = day();
+    const maxQty = Math.max(1, Math.min(10, Number(state.me.consumer?.cylinder_quota || 5)));
+    $('book-quantity').max = String(maxQty);
+    $('waitlist-wrap').hidden = state.me.stock?.available !== 0;
+    $('book-waitlist').checked = false;
     const type = state.me.consumer?.consumer_type || 'domestic';
     if (!Array.from($('book-type').options).some((option) => option.value === type)) $('book-type').append(new Option(label(type), type));
     $('book-type').value = type; Array.from($('book-type').options).forEach((option) => { option.disabled = option.value !== type; }); $('book-date').max = day();
@@ -312,8 +316,9 @@
   }
   async function updateQuote() {
     const version = ++state.quoteVersion; state.quote = null; $('book-submit').disabled = true;
+    const maxQty = Math.max(1, Number($('book-quantity').max || 5));
     const quantity = Number($('book-quantity').value);
-    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 5) { set('booking-quote', 'Choose a whole quantity from 1 to 5.'); return; }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > maxQty) { set('booking-quote', `Choose a whole quantity from 1 to ${maxQty}.`); return; }
     set('booking-quote', 'Checking current charges...');
     try {
       const query = new URLSearchParams({ quantity, cylinder_type: $('book-type').value, delivery_tier: 'standard' });
@@ -332,6 +337,7 @@
     await busy(node, async () => {
       try {
         const data = formData(form); data.quantity = Number(data.quantity); data.address_id = Number(data.address_id);
+        data.allow_waitlist = Boolean($('book-waitlist').checked);
         const fingerprint = JSON.stringify(data);
         data.idempotency_key = form.dataset.requestFingerprint === fingerprint && form.dataset.requestKey ? form.dataset.requestKey : idempotency('booking');
         form.dataset.requestKey = data.idempotency_key; form.dataset.requestFingerprint = fingerprint;
@@ -434,10 +440,23 @@
     } catch (err) { if (version === state.detailVersion) node.replaceChildren(el('p', `Delivery details unavailable. ${err.message}`, 'cp-notice cp-error')); }
   }
   async function issueVerification(id, node, version) {
-    const result = await post(`/consumer/bookings/${id}/verification`); if (version !== state.detailVersion || !$('detail-dialog').open) return;
+    const [result, qr] = await Promise.all([
+      post(`/consumer/bookings/${id}/verification`),
+      api(`/qr/${id}`).catch(() => null),
+    ]);
+    if (version !== state.detailVersion || !$('detail-dialog').open) return;
     const previous = node.querySelector('[data-verification]'); if (previous) previous.remove();
     const box = el('div', null, 'cp-notice'); box.dataset.verification = 'true';
-    box.append(el('strong', 'Delivery verification'), el('p', 'Share this code with the assigned agent only after receiving your cylinder.'), el('div', result.otp, 'cp-otp'), el('p', `Expires ${date(result.expires_at, true)}. This code is single use and private to your account.`)); node.append(box);
+    box.append(el('strong', 'Delivery verification'), el('p', 'Share this code with the assigned agent only after receiving your cylinder.'), el('div', result.otp, 'cp-otp'), el('p', `Expires ${date(result.expires_at, true)}. This code is single use and private to your account.`));
+    if (qr && typeof qr.png_b64 === 'string' && qr.png_b64) {
+      const qrWrap = el('div', null, 'cp-qr-wrap');
+      const qrImg = el('img', null, 'cp-qr-img');
+      qrImg.src = `data:image/png;base64,${qr.png_b64}`;
+      qrImg.alt = 'Delivery confirmation QR code';
+      qrWrap.append(qrImg, el('p', 'Agent can scan this QR code directly during handover.', 'cp-muted'));
+      box.append(qrWrap);
+    }
+    node.append(box);
     clearTimeout(state.otpTimer); const remaining = new Date(result.expires_at).getTime() - Date.now();
     state.otpTimer = setTimeout(() => { box.replaceChildren(el('strong', 'This verification code has expired. Request a new code when you receive the cylinder.')); }, Math.max(0, Math.min(remaining || 0, 2147483647)));
   }
@@ -480,7 +499,66 @@
       await busy(btn, async () => { try { await work(formData(form), form); } catch (err) { set(errorId, err.message); } });
     });
   }
-  async function refreshFinancials() { await Promise.allSettled([loadMe(), loadLatest(), loadBookings(), loadWallet(), loadInvoices(), loadPayments(), loadNotifications()]); }
+  async function loadCylinderCadence() {
+    try {
+      const data = await api('/consumers/cylinder-status');
+      const note = $('cadence-note');
+      if (data && Number.isFinite(Number(data.avg_cycle_days)) && Number(data.sample_deliveries) >= 2) {
+        note.textContent = `Typical refill cadence: every ~${data.avg_cycle_days} days (${data.sample_deliveries} past deliveries).`;
+        note.hidden = false;
+      } else {
+        note.hidden = true;
+      }
+    } catch (_) {
+      $('cadence-note').hidden = true;
+    }
+  }
+  function connectConsumerEvents() {
+    if (state.streamStop || !token()) return;
+    let stopped = false, controller = null, retryMs = 3000, timer = null;
+    async function listen() {
+      if (stopped || !token()) return;
+      controller = new AbortController();
+      try {
+        const res = await fetch('/events/stream', {
+          headers: { Authorization: `Bearer ${token()}`, Accept: 'text/event-stream' },
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          if ([401, 403, 404].includes(res.status)) return;
+          throw new Error('stream closed');
+        }
+        retryMs = 3000;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!stopped) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buffer.indexOf('\n\n')) !== -1) {
+            const chunk = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            if (chunk.includes('data:')) {
+              clearTimeout(state.streamDebounce);
+              state.streamDebounce = setTimeout(() => { refreshFinancials(); }, 500);
+            }
+          }
+        }
+      } catch (err) {
+        if (stopped || err?.name === 'AbortError') return;
+      }
+      if (!stopped) {
+        timer = setTimeout(listen, retryMs);
+        retryMs = Math.min(30000, retryMs * 2);
+      }
+    }
+    listen();
+    state.streamStop = () => { stopped = true; clearTimeout(timer); if (controller) controller.abort(); };
+  }
+  async function refreshFinancials() { await Promise.allSettled([loadMe(), loadLatest(), loadBookings(), loadWallet(), loadInvoices(), loadPayments(), loadNotifications(), loadCylinderCadence()]); }
   function switchTab(name, focus = false) {
     if (!['overview', 'bookings', 'wallet', 'notifications', 'support', 'account'].includes(name)) name = 'overview';
     state.tab = name;
@@ -514,7 +592,7 @@
     document.querySelectorAll('[data-action="new-booking"]').forEach((node) => node.addEventListener('click', () => openNewBooking().catch((err) => toast(err.message, true))));
     $('detail-dialog').addEventListener('close', clearDetail);
     $('document-dialog').addEventListener('close', clearDocument);
-    window.addEventListener('pagehide', () => { clearDocument(); clearDetail(); });
+    window.addEventListener('pagehide', () => { clearDocument(); clearDetail(); if (state.streamStop) state.streamStop(); });
     $('booking-dialog').addEventListener('close', () => { state.quoteVersion++; state.quote = null; });
     $('booking-filter').addEventListener('change', () => { state.page = 1; loadBookings(); });
     $('booking-prev').addEventListener('click', () => { if (state.page > 1) { state.page--; loadBookings(); } });
@@ -547,7 +625,7 @@
     handleForm('action-form', 'action-error', async (data) => { if (!state.action) return; await state.action(data.reason || '', Number(data.rating)); closeDialog('action-dialog'); state.action = null; });
     handleForm('reset-confirm-form', 'reset-confirm-status', async (data) => { await post('/auth/password-reset/confirm', data); $('reset-confirm-form').reset(); signOut(); });
     $('password-reset').addEventListener('click', (event) => busy(event.currentTarget, async () => { try { const email = state.me?.consumer?.email; if (!email) throw new Error('Add your registered email before requesting a recovery token.'); const data = await post('/auth/password-reset/request', { account: email, kind: 'consumer' }); set('password-status', data.message || 'Recovery request received. Check your registered email when email delivery is configured.'); } catch (err) { set('password-status', err.message); } }));
-    switchTab(window.location.hash.slice(1)); refresh();
+    switchTab(window.location.hash.slice(1)); refresh(); connectConsumerEvents();
   }
   init();
 }());

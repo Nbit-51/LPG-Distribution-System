@@ -1,34 +1,36 @@
 # Architecture And State
 
-These diagrams describe the current modules and persisted fields, not a proposed
-microservice architecture or a claim of deployment verification. Document routes
-are registered, and the 16-group disposable-MySQL API run
-passed, including `v005_documents`. Full-suite and actual-browser results, and
-the pending rerun of new request-size integration assertions, are tracked
-separately in [Integration Checks](INTEGRATION.md).
+These diagrams describe the current modules and persisted fields. Local offline
+`pytest` checks pass against isolated/mocked and SQLite test fixtures; live MySQL
+integration checks (including `v006_performance_indexes`) remain separate verification
+steps documented in [Integration Checks](INTEGRATION.md).
 
 ## Module Relationships
 
 ```mermaid
 flowchart TD
-    UI[static / public and role-specific portals] --> Main[app.main]
-    Main --> Routes[Registered app routers]
-    Routes --> Access[app.core.access]
-    Access --> Auth[app.auth.service / JWT and direct bcrypt]
-    Auth --> DB[app.database / MySQL transactions]
-    Routes --> Booking[app.bookings.service]
-    Routes --> Allocation[app.allocation.service]
-    Routes --> Delivery[app.delivery.service via delivery_agents and qr routes]
-    Routes --> Payments[app.payments.service]
-    Routes --> Other[Consumer, agency, support and admin services]
-    Routes --> Sim[app.allocation.simulation]
-    Booking --> Invoices[app.invoices.service]
+    UI["static portals (HTML/CSS + external JS, zero inline scripts)"] --> Proxy["ProxyHeadersMiddleware (TRUST_PROXY_HEADERS)"]
+    Proxy --> Main["app.main (strict script-src self CSP, X-Request-ID)"]
+    Main --> Routes["Registered app routers"]
+    Routes --> Access["app.core.access"]
+    Access --> Auth["app.auth.service (HS256 JWT, bcrypt, bounded lockout)"]
+    Auth --> DB["app.database (pooled MySQL TX, TTL ping check, bounded cache)"]
+    Routes --> Booking["app.bookings.service (waitlist + idempotency)"]
+    Routes --> Allocation["app.allocation.service (queue, sweep, live-snapshot)"]
+    Routes --> Delivery["app.delivery.service (OTP/QR + empty_returned)"]
+    Routes --> Payments["app.payments.service (two-phase order creation)"]
+    Routes --> Other["Consumer, Agency, Support, Admin Forecast, Operations"]
+    Routes --> Sim["app.allocation.simulation (DB-free engine)"]
+    Booking --> Invoices["app.invoices.service"]
     Booking --> Payments
-    Booking --> Supply[app.supply.service]
+    Booking --> Supply["app.supply.service"]
     Allocation --> Sim
     Allocation --> Supply
     Delivery --> Supply
     Delivery --> Payments
+    Services["Business services"] --> Broker["app.core.events (DB audit + in-process SSE EventBroker)"]
+    Broker --> Stream["GET /events/stream (scoped SSE updates)"]
+    Stream --> UI
     Supply --> DB
     Booking --> DB
     Invoices --> DB
@@ -36,33 +38,50 @@ flowchart TD
     Allocation --> DB
     Delivery --> DB
     Other --> DB
-    Payments --> Gateway[app.payments.gateway / sandbox or Razorpay TEST]
-    Routes --> DocRoutes[app.documents.routes / scoped multipart and download]
-    DocRoutes --> Docs[app.documents.service]
+    Payments -.->|"Outside DB TX & lock"| Gateway["app.payments.gateway (sandbox or Razorpay TEST)"]
+    AuthRoutes["app.auth.reset"] -.->|"Outside DB TX"| SMTP["smtplib relay"]
+    Routes --> DocRoutes["app.documents.routes (length guard & scoped routes)"]
+    DocRoutes --> Docs["app.documents.service (chunked integrity read)"]
     Docs --> DB
-    Docs --> Photo[Pillow decode and fresh JPEG or PNG encoding]
-    Docs --> Private[PRIVATE_UPLOAD_DIR / private filesystem bytes]
-    Operator[Explicit release command] --> Runner[app.migrations / v001 through v005]
+    Docs --> Photo["Pillow decode and clean re-encode"]
+    Docs --> Private["PRIVATE_UPLOAD_DIR"]
+    Operator["Explicit release command"] --> Runner["app.migrations (v001 through v006)"]
     Runner --> DB
 ```
 
-`app.core.events` writes audit/notification records through the database helper;
-business services call it when recording operational events. It is not an external
-message broker. MySQL transactions are request/business-operation scoped, not a
-global transaction covering filesystem writes or payment-provider network calls.
-Simulation has no outgoing database edge: `allocation_plan` is a pure calculation
-used by both the simulator and the separately authorized operational allocator.
-Startup imports routers but does not invoke the migration runner.
-Document POST middleware requires numeric Content-Length with a 5 MiB declared
-request cap; the photo reader/decoder separately enforces 4 MiB actual photo bytes.
-The admin delivery-proof endpoint exposes audit state only, never confirmation
-secrets or an administrator completion bypass.
+`app.core.events` writes `platform_events` and `notifications` rows via `app.database`
+and broadcasts lightweight update triggers to scoped channels (`consumer`, `agent`, `agency`,
+`global_admin`) via the in-process `EventBroker`, which feeds connected `GET /events/stream`
+SSE clients without holding MySQL connections open. Both outbound payment gateway order
+creation (`RazorpayTestGateway.create_order`) and password-reset SMTP delivery (`smtplib.SMTP`)
+run outside open MySQL transactions/locks so external latency cannot exhaust `DB_POOL_SIZE`.
+Read-only static metadata caches (`priority_policies`, `booking_restrictions`) are bounded
+(`MAX_STATIC_CACHE = 128`) and explicitly cleared via `invalidate_static_cache()` when
+administrators update policies.
 
-The frontend response policy is also in `app.main`: requests with Authorization
-receive `Cache-Control: no-store`; otherwise HTML, JavaScript and CSS responses
-receive `no-cache` for revalidation. Rebuilt landing/auth/consumer assets use
-`?v=20261016-rebuild` URL versions. This is cache invalidation, not a new backend
-or a change to object authorization.
+The frontend response policy in `app.main` enforces strict CSP (`script-src 'self'`,
+no `'unsafe-inline'`), `Cache-Control: no-store` when `Authorization` is present, and
+`no-cache` for unauthenticated static HTML/JS/CSS revalidation using `?v=20261209-v2` keys.
+
+## Two-Phase Order & Event Flow
+
+```mermaid
+sequenceDiagram
+    participant Client as Portal Browser
+    participant API as FastAPI Route / Service
+    participant DB as MySQL Transaction
+    participant Ext as Razorpay TEST / SMTP
+    participant SSE as EventBroker (/events/stream)
+
+    Client->>API: POST /payments/orders (with idempotency_key)
+    API->>DB: Phase 1 - Lock & insert creating row
+    DB-->>API: Commit placeholder & release lock
+    API->>Ext: Phase 2 - Create external test order
+    Ext-->>API: Provider order ID (or error deletes placeholder)
+    API->>DB: Phase 3 - Update status=created, emit audit
+    DB-->>SSE: publish_event to scoped agency/consumer channels
+    SSE-->>Client: event: update (debounced UI refresh)
+```
 
 ## Key Entities
 
@@ -88,14 +107,10 @@ erDiagram
     agencies ||--o{ verification_documents : scopes_metadata
 ```
 
-The diagram is a relationship summary, not a complete schema. Services require
-one authoritative invoice for financial checks; legacy duplicate invoices need
-reconciliation. Wallet payments need not reference a booking. `verification_documents`
-uses `actor_type` plus `actor_id` for consumer/agent ownership, validated in the
-service rather than a polymorphic SQL foreign key. It stores metadata/hash, not
-image bytes. `bookings.current_assignment_id` identifies the active assignment;
-older assignment/event rows remain history. Legacy wallet fields are not a source
-of trusted opening credit for the paise ledger.
+`inventory_reservations.empty_returned` tracks returned empty cylinder counts captured either
+during OTP/QR completion (`POST /agent/bookings/{id}/complete`) or post-delivery
+(`POST /agent/bookings/{id}/empty-return`, `POST /supply/bookings/{id}/empty-return`), paired
+with `supply_stock.cylinders_returned` and `inventory_movements`.
 
 ## Booking And Payment Fields
 
@@ -106,7 +121,7 @@ stateDiagram-v2
         pending --> approved: operator approval after payment
         pending --> allocated: complete stock reservation
         approved --> allocated: complete stock reservation
-        pending --> pending: partial reservation retains request
+        pending --> pending: partial reservation or waitlist retains request
         approved --> pending: partial reservation
         pending --> cancelled: eligible cancellation
         approved --> cancelled: eligible cancellation
@@ -122,11 +137,10 @@ stateDiagram-v2
     }
 ```
 
-These fields are independent. Delivery does **not** change `bookings.status` to
-`delivered`; completion updates delivery/assignment state and timestamps. A booking
-can be paid while waiting for stock, or allocated while awaiting gateway payment.
-Dispatch requires complete allocation and authoritative settled payment. Refund
-provider progress is tracked separately in `refunds.status`.
+These fields remain independent. Delivery does **not** overwrite `bookings.status`; completion
+updates `delivery_assignments` and `bookings.delivery_status` / `delivered_at`. A booking can
+be waitlisted (`allow_waitlist=true`) or settled while awaiting stock, while dispatch requires
+complete stock reservation and authoritative `paid` status.
 
 ## Assignment State
 
@@ -138,18 +152,12 @@ stateDiagram-v2
     assigned --> reassignment_required: release or audited reassignment
     agent_accepted --> consumer_approved: owning consumer approves before deadline
     agent_accepted --> consumer_rejected: owning consumer rejects
-    agent_accepted --> approval_expired: authorized expiry after 24 hours
+    agent_accepted --> approval_expired: expire-approval or maintenance sweep after 24h
     agent_accepted --> reassignment_required: release with reason
     consumer_approved --> out_for_delivery: paid booking and dispatch movement
     consumer_approved --> reassignment_required: release before dispatch
-    out_for_delivery --> delivered: valid current single-use OTP or QR
+    out_for_delivery --> delivered: single-use OTP or scanned QR + empty_returned
     out_for_delivery --> failed: agent reports failure with reason
     failed --> reassignment_required: operator confirms returned stock
     delivered --> disputed: owning consumer raises dispute
 ```
-
-Release states clear the booking's agent and set its delivery state to
-`reassignment_required`; a later assignment creates a **new** assignment row rather
-than rewriting the old row to `assigned`. Stale proofs are revoked. Pending agent
-approval, photo `submitted` metadata, consumer KYC review and consumer delivery
-consent are separate decisions; none implies another.

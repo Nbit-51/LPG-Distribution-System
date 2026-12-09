@@ -96,8 +96,9 @@ def create_booking(data: BookingCreate, actor=None):
         if data.payment_method == "COD":
             raise ValueError("New bookings require wallet or Razorpay TEST payment; legacy COD records remain readable.")
         stock = execute_query("SELECT COALESCE(SUM(cylinders_available),0) AS available FROM supply_stock WHERE agency_id=%s", (data.agency_id,))[0]
+        waitlisted = int(stock["available"]) < data.cylinders_requested
         # Requests enter priority allocation without consuming stock here.
-        if int(stock["available"]) < data.cylinders_requested:
+        if waitlisted and not data.allow_waitlist:
             raise ValueError("Agency stock is currently insufficient. Try again after replenishment.")
         address = consumer.get("address")
         if data.address_id:
@@ -121,8 +122,19 @@ def create_booking(data: BookingCreate, actor=None):
             debit_wallet(data.consumer_id, pricing["total_paise"], "booking:" + str(booking_id), booking_id)
             execute_update("UPDATE invoices SET payment_status='paid' WHERE booking_id=%s", (booking_id,))
             execute_update("UPDATE bookings SET payment_status='paid' WHERE booking_id=%s", (booking_id,))
-        record_history(booking_id, "created", "Refill request placed in the agency priority queue.", actor)
-        notify("consumer", data.consumer_id, "Booking placed", "Your refill request is awaiting priority allocation.", booking_id)
+        history_note = (
+            "Waitlisted refill request placed in the agency priority queue awaiting replenishment."
+            if waitlisted else "Refill request placed in the agency priority queue."
+        )
+        record_history(booking_id, "created", history_note, actor)
+        notify(
+            "consumer",
+            data.consumer_id,
+            "Booking waitlisted" if waitlisted else "Booking placed",
+            "Your refill request is queued and awaits agency replenishment and priority allocation."
+            if waitlisted else "Your refill request is awaiting priority allocation.",
+            booking_id,
+        )
         return get_booking_by_id(booking_id)
 
 

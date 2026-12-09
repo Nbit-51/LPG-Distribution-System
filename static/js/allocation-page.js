@@ -2,9 +2,10 @@
   'use strict';
   const element = id => document.getElementById(id);
   const PAGE_SIZE = 25;
-  const state = { user: null, agencies: new Map(), selected: null, ready: false, busy: false,
-    crisisActive: null, version: 0, historyVersion: 0, historyPage: 1, historyTotal: 0 };
-  const escape = value => escapeHtml(value ?? 'Not returned');
+  const state = {
+    user: null, agencies: new Map(), selected: null, ready: false, busy: false,
+    crisisActive: null, version: 0, historyVersion: 0, historyPage: 1, historyTotal: 0,
+  };
   const value = number => number === null || number === undefined ? 'Not returned' : String(number);
 
   function message(text, tone = '') {
@@ -48,7 +49,13 @@
   }
 
   function emptyRow(id, columns, text) {
-    element(id).innerHTML = `<tr><td colspan="${columns}" class="table-empty">${escape(text)}</td></tr>`;
+    element(id).replaceChildren(emptyRowEl(text, columns));
+  }
+
+  function appendCell(tr, text) {
+    const td = tr.insertCell();
+    td.textContent = text ?? 'Not returned';
+    return td;
   }
 
   function resetAgency() {
@@ -96,12 +103,9 @@
     } while (loaded < total);
     state.agencies = agencies;
     const select = element('agency-select');
-    select.innerHTML = '<option value="">Select an agency</option>';
+    select.replaceChildren(new Option('Select an agency', ''));
     for (const [id, agency] of agencies) {
-      const option = document.createElement('option');
-      option.value = String(id);
-      option.textContent = `${agency.agency_name} (#${id})`;
-      select.appendChild(option);
+      select.append(new Option(`${agency.agency_name} (#${id})`, String(id)));
     }
     select.value = '';
     controls();
@@ -126,11 +130,18 @@
         state.historyPage = Math.ceil(data.total / PAGE_SIZE);
         return loadHistory();
       }
-      element('history-body').innerHTML = data.results.map(row => `<tr>
-        <td>#${escape(row.booking_id)}</td><td>${escape(row.full_name)}</td><td>${escape(row.consumer_type)}</td>
-        <td>${escape(row.agency_name)}</td><td>${escape(row.cylinders_allocated)}</td>
-        <td>${escape(row.priority_score)}</td><td>${escape(row.allocated_at ? fmtDateTime(row.allocated_at) : null)}</td>
-      </tr>`).join('');
+      const tbody = element('history-body');
+      tbody.replaceChildren();
+      for (const row of data.results) {
+        const tr = tbody.insertRow();
+        appendCell(tr, `#${row.booking_id}`);
+        appendCell(tr, row.full_name);
+        appendCell(tr, row.consumer_type);
+        appendCell(tr, row.agency_name);
+        appendCell(tr, row.cylinders_allocated);
+        appendCell(tr, row.priority_score);
+        appendCell(tr, row.allocated_at ? fmtDateTime(row.allocated_at) : null);
+      }
       if (!data.results.length) emptyRow('history-body', 7, 'No allocation history for this agency.');
       element('history-range').textContent = data.total ? `${(page - 1) * PAGE_SIZE + 1}-${(page - 1) * PAGE_SIZE + data.results.length} of ${data.total}` : '0 records';
     } catch (error) {
@@ -156,7 +167,9 @@
     const history = loadHistory();
     try {
       const [shortage, crisis, policy] = await Promise.all([
-        api.get(`/allocation/shortage/${id}`), api.get(`/allocation/crisis/${id}/status`), api.get(`/allocation/policy/${id}`)
+        api.get(`/allocation/shortage/${id}`),
+        api.get(`/allocation/crisis/${id}/status`),
+        api.get(`/allocation/policy/${id}`),
       ]);
       if (version !== state.version || state.selected !== id) return;
       if (agencyId(shortage.agency_id) !== id || agencyId(crisis.agency_id) !== id || agencyId(policy.agency_id) !== id ||
@@ -169,7 +182,15 @@
       element('crisis-status').dataset.active = String(state.crisisActive);
       element('crisis-threshold').value = crisis.threshold_cylinders ?? '';
       element('policy-version').textContent = `Version ${value(policy.version)} | Ageing rate ${value(policy.ageing_rate)} / day`;
-      element('policy-body').innerHTML = policy.classes.map(row => `<tr><td>${escape(row.consumer_type)}</td><td>${escape(row.priority_rank)}</td><td>${escape(row.max_cylinders)}</td><td>${escape(row.crisis_max)}</td></tr>`).join('');
+      const policyBody = element('policy-body');
+      policyBody.replaceChildren();
+      for (const row of policy.classes) {
+        const tr = policyBody.insertRow();
+        appendCell(tr, row.consumer_type);
+        appendCell(tr, row.priority_rank);
+        appendCell(tr, row.max_cylinders);
+        appendCell(tr, row.crisis_max);
+      }
       if (!policy.classes.length) emptyRow('policy-body', 4, 'No allocation policies returned.');
       state.ready = true;
       message(canWrite() ? 'Agency records loaded.' : 'Agency records loaded. Your account is read-only.');
@@ -188,14 +209,38 @@
   function showAllocation(data) {
     element('allocation-result').hidden = false;
     element('allocation-result-message').textContent = data.message ?? 'Allocation response received.';
-    const fields = [['Fully allocated bookings', 'bookings_allocated'], ['Partially reserved bookings', 'bookings_partially_reserved'],
-      ['Skipped bookings', 'bookings_skipped'], ['Cylinders reserved in this run', 'allocated_qty'],
-      ['Stock before', 'stock_before'], ['Stock remaining', 'stock_remaining']];
-    element('allocation-result-summary').innerHTML = fields.map(([label, key]) => `<tr><th>${label}</th><td>${escape(data[key])}</td></tr>`).join('');
-    element('allocation-decisions').innerHTML = Array.isArray(data.decisions) ? data.decisions.map(row => `<tr>
-      <td>#${escape(row.booking_id)}</td><td>${escape(row.consumer_name)}</td><td>${escape(row.allocated_qty)}</td>
-      <td>${escape(row.requested_qty)}</td><td>${escape(row.reason)}</td></tr>`).join('') : '';
-    if (!Array.isArray(data.decisions) || !data.decisions.length) emptyRow('allocation-decisions', 5, 'No reservation decisions returned.');
+    const fields = [
+      ['Fully allocated bookings', 'bookings_allocated'],
+      ['Partially reserved bookings', 'bookings_partially_reserved'],
+      ['Skipped bookings', 'bookings_skipped'],
+      ['Cylinders reserved in this run', 'allocated_qty'],
+      ['Stock before', 'stock_before'],
+      ['Stock remaining', 'stock_remaining'],
+    ];
+    const summaryBody = element('allocation-result-summary');
+    summaryBody.replaceChildren();
+    for (const [label, key] of fields) {
+      const tr = summaryBody.insertRow();
+      const th = document.createElement('th');
+      th.textContent = label;
+      const td = document.createElement('td');
+      td.textContent = data[key] ?? 'Not returned';
+      tr.append(th, td);
+    }
+    const decisionsBody = element('allocation-decisions');
+    decisionsBody.replaceChildren();
+    if (!Array.isArray(data.decisions) || !data.decisions.length) {
+      emptyRow('allocation-decisions', 5, 'No reservation decisions returned.');
+      return;
+    }
+    for (const row of data.decisions) {
+      const tr = decisionsBody.insertRow();
+      appendCell(tr, `#${row.booking_id}`);
+      appendCell(tr, row.consumer_name);
+      appendCell(tr, row.allocated_qty);
+      appendCell(tr, row.requested_qty);
+      appendCell(tr, row.reason);
+    }
   }
 
   async function mutate(kind) {
@@ -226,7 +271,6 @@
         confirmation = `Resolve crisis mode at ${name} (#${id})?`;
       } else throw new Error('Unknown allocation action.');
       if (!window.confirm(confirmation)) return;
-      // Capture the selected scope once; block changes until the confirmed write settles.
       state.busy = true;
       submitted = true;
       controls();

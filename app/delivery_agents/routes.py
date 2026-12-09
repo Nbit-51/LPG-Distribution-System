@@ -49,7 +49,12 @@ def update_status(booking_id: int, body: schemas.DeliveryStatusUpdate, user=Depe
 
 @router.post("/agent/bookings/{booking_id}/complete")
 def complete(booking_id: int, body: schemas.VerificationComplete, user=Depends(approved_agent)):
-    return delivery.complete(booking_id, user, body.code, body.method, body.assignment_id)
+    return delivery.complete(booking_id, user, body.code, body.method, body.assignment_id, body.empty_returned)
+
+
+@router.post("/agent/bookings/{booking_id}/empty-return")
+def agent_empty_return(booking_id: int, body: schemas.EmptyReturnCreate, user=Depends(approved_agent)):
+    return delivery.record_empty_return(booking_id, body.quantity, user)
 
 
 @router.post("/agent/bookings/{booking_id}/claim")
